@@ -415,6 +415,20 @@ class _Com:
             pass
 
 
+# Documented VT_BOOL properties used by the bridge and Desktop Select readers.
+# Microsoft UI Automation element, pattern-availability and pattern propids:
+# https://learn.microsoft.com/windows/win32/winauto/uiauto-automation-element-propids
+# https://learn.microsoft.com/windows/win32/winauto/uiauto-control-pattern-availability-propids
+# https://learn.microsoft.com/windows/win32/winauto/uiauto-control-pattern-propids
+_BOOLEAN_PROPERTY_IDS = frozenset({
+    30008, 30009, 30010, 30019, 30022,  # Focus, enabled, password, offscreen.
+    30027, 30028, 30029, 30030, 30031, 30032, 30033, 30034, 30035,
+    30036, 30037, 30038, 30039, 30040, 30041, 30042, 30043, 30044,  # Pattern availability.
+    30046, 30058, 30079,  # Value read-only, vertical scrollable, selected.
+    30090, 30149,  # LegacyIAccessible and TextEdit availability.
+})
+
+
 class Element(_Com):
     def element_property(self, property_id):
         """Read a UIA element relation, excluding reserved NotSupported objects.
@@ -472,6 +486,15 @@ class Element(_Com):
         try:
             # GetCurrentPropertyValueEx(ignoreDefaultValue=True) retains unknowns.
             self.call(11, (C.c_int32, W.BOOL, C.POINTER(VARIANT)), property_id, True, C.byref(variant))
+            if property_id in _BOOLEAN_PROPERTY_IDS:
+                if variant.vt == 11:
+                    return bool(variant.boolean)
+                if variant.vt in (3, 19):
+                    # Some providers encode documented booleans as 32-bit
+                    # integers. Do not coerce enums, unknowns or malformed flags.
+                    value = variant.i4 if variant.vt == 3 else variant.ui4
+                    return bool(value) if value in (0, 1) else None
+                return None
             if variant.vt == 8:
                 n = oleaut32.SysStringLen(variant.pointer) if variant.pointer else 0
                 if n > 1024 * 1024:

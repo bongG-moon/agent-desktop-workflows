@@ -82,6 +82,99 @@ class LinkedWindowTests(TestCase):
         self.assertEqual(report['steps'][0]['receipt']['verification_scope'],'recorded_window_opened')
         self.assertEqual(report['steps'][1]['receipt']['window_context'],self.child['window_context'])
 
+    def test_related_detail_ignores_same_title_in_an_unrelated_app_instance(self):
+        self.child['window_context'] = scope(after_step=1, related=True)
+        self.records[:] = [window(9)]
+        sent = []
+        def execute(bound, *args, **kwargs):
+            sent.append(bound.hwnd)
+            if len(sent) == 1:
+                self.records.append(window(2))
+            return dict(status='verified', input_dispatched=True)
+        with (mock.patch('capture_windows.related', side_effect=lambda child, parent: child.hwnd == 2),
+              mock.patch.object(flow.live, 'execute', side_effect=execute)):
+            report = flow.run(self.recipe)
+        self.assertEqual(report['status'], 'verified', report)
+        self.assertEqual(sent, [self.owner.hwnd, 2, self.owner.hwnd])
+
+    def test_related_title_collision_is_filtered_before_readonly_uniqueness_check(self):
+        self.child['window_context'] = scope(after_step=1, related=True)
+        self.records[:] = [window(8), window(2), window(9, 'Other detail')]
+        with mock.patch('capture_windows.related', side_effect=lambda child, parent: child.hwnd == 2):
+            routes = window_context.WindowRoutes(self.recipe['steps'], self.owner, 'Manager', read_only=True)
+            found = routes.resolve(self.child['window_context'])
+        self.assertEqual(found.hwnd, 2)
+        self.assertEqual(routes.observed_windows[window_context._key(self.child['window_context'])], self.records)
+
+    def test_related_title_collision_refuses_two_related_and_defers_unrelated_windows(self):
+        self.child['window_context'] = scope(after_step=1, related=True)
+        self.records[:] = [window(2), window(8)]
+        with mock.patch('capture_windows.related', return_value=True):
+            routes = window_context.WindowRoutes(self.recipe['steps'], self.owner, 'Manager', read_only=True)
+            with self.assertRaisesRegex(window_context.ContextError, 'recorded_window_ambiguous'):
+                routes.resolve(self.child['window_context'])
+        with mock.patch('capture_windows.related', return_value=False):
+            routes = window_context.WindowRoutes(self.recipe['steps'], self.owner, 'Manager', read_only=True)
+            self.assertIsNone(routes.resolve(self.child['window_context']))
+
+    def test_double_click_baseline_ignores_unrelated_windows_before_opening_detail(self):
+        self.recipe['steps'][0] = dict(action='double-click-result')
+        self.child['window_context'] = scope(after_step=1, related=True)
+        for unrelated in ([window(8)], [window(8), window(9)]):
+            with self.subTest(unrelated=len(unrelated)), mock.patch(
+                    'capture_windows.related', side_effect=lambda child, parent: child.hwnd == 2):
+                self.records[:] = unrelated
+                routes = window_context.WindowRoutes(self.recipe['steps'], self.owner, 'Manager')
+                routes.before(1)
+                self.assertIsNone(routes.baselines[window_context._key(self.child['window_context'])][1])
+                self.records.append(window(2))
+                routes.after(1, dict(status='delivered_unverified', input_dispatched=True))
+                self.assertEqual(routes.resolve(self.child['window_context']).hwnd, 2)
+                with self.assertRaisesRegex(window_context.ContextError, 'expected_new_window_already_open'):
+                    routes.before(1)
+
+    def test_related_collision_preserves_descendant_rule_and_checks_process_lifetime(self):
+        self.child['window_context'] = scope(after_step=1, related=True)
+        self.records[:] = [window(2), window(8)]
+        with (mock.patch.object(flow.app.bridge, 'owned', return_value=False),
+              mock.patch('capture_windows._descendant', side_effect=lambda pid, created, parent: pid == 102)):
+            routes = window_context.WindowRoutes(self.recipe['steps'], self.owner, 'Manager', read_only=True)
+            found = routes.resolve(self.child['window_context'])
+            self.assertEqual(found.hwnd, 2)
+            self.records[0]['process_started_utc_ticks'] = '5678'
+            with self.assertRaisesRegex(window_context.ContextError, 'recorded_window_lifetime_changed'):
+                routes.check(self.child['window_context'], found)
+
+    def test_related_collision_keeps_existing_window_in_the_opener_baseline(self):
+        self.child['window_context'] = scope(after_step=1, related=True)
+        self.records[:] = [window(2), window(8)]
+        with mock.patch('capture_windows.related', side_effect=lambda child, parent: child.hwnd == 2):
+            routes = window_context.WindowRoutes(self.recipe['steps'], self.owner, 'Manager')
+            routes.before(1)
+            routes.after(1, dict(status='verified', input_dispatched=True))
+            with self.assertRaisesRegex(window_context.ContextError, 'expected_new_window_already_open'):
+                routes.resolve(self.child['window_context'])
+
+    def test_unambiguous_related_window_has_no_extra_relation_or_inventory_pass(self):
+        self.child['window_context'] = scope(after_step=1, related=True)
+        self.records[:] = [dict(window(2), pid=self.owner.pid), window(9, 'Other detail')]
+        with (mock.patch('capture_windows.related', return_value=True) as relation,
+              mock.patch.object(flow.app, 'windows', return_value=self.records) as inventory,
+              mock.patch.object(flow.app.bridge, 'Binding', side_effect=binding) as bindings):
+            routes = window_context.WindowRoutes(self.recipe['steps'], self.owner, 'Manager', read_only=True)
+            self.assertEqual(routes.resolve(self.child['window_context']).hwnd, 2)
+        relation.assert_called_once()
+        bindings.assert_called_once()
+        self.assertEqual(inventory.call_count, 2)
+
+    def test_uncertain_related_candidate_does_not_silently_select_the_other_window(self):
+        self.child['window_context'] = scope(after_step=1, related=True)
+        self.records[:] = [window(2), window(8)]
+        with mock.patch('capture_windows.related', side_effect=flow.app.bridge.BridgeError('binding_changed')):
+            routes = window_context.WindowRoutes(self.recipe['steps'], self.owner, 'Manager', read_only=True)
+            with self.assertRaisesRegex(flow.app.bridge.BridgeError, 'binding_changed'):
+                routes.resolve(self.child['window_context'])
+
     def test_double_click_step_alone_observes_its_popup_and_never_sends_again(self):
         from test_visual_target import image, visual, VisualTargets
         marker = visual.from_frame(VisualTargets.window, image((35,42)), (235,162))

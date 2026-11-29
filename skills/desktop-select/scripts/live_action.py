@@ -422,17 +422,21 @@ def execute(binding, uia, element, node, action, value=None, *, still_valid, jus
         return None
 
     def verify_write(read_matches):
-        # Most Windows providers update synchronously. Give a lagging provider
-        # one last read after the original settle interval, never another write.
+        # Synchronous providers keep the single-read fast path. A lagging
+        # provider can finish early; backoff bounds extra reads to three within
+        # the existing 350 ms budget. Never send another write while settling.
         deadline = time.monotonic() + VALUE_SETTLE_SECONDS
         check_target()
         matched = read_matches()
-        remaining = deadline - time.monotonic()
-        if matched is not True and VALUE_SETTLE_SECONDS > 0:
-            if remaining > 0:
-                time.sleep(remaining)
+        pause = .05
+        while matched is not True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(pause, remaining))
             check_target()
             matched = read_matches()
+            pause *= 2
         if matched is True:
             return receipt('verified', 'current_state_matched', 'matched')
         if matched is False:

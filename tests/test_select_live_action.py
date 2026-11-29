@@ -368,6 +368,68 @@ class LiveActionTests(unittest.TestCase):
         self.assertEqual((result['status'], result['input_dispatched']), ('delivered_unverified', True))
         self.assertEqual(self.calls, [(self.combo, 'SetValue', 'N')])
 
+    def test_delayed_value_returns_when_observed_within_original_settle_budget(self):
+        for ready_after, expected_wait in ((.04, .05), (.12, .15), (.3, .35)):
+            with self.subTest(ready_after=ready_after):
+                self.combo.props[30045] = 'old'
+                self.calls.clear()
+                clock, waits = [0.0], []
+                def sleep(seconds):
+                    self.assertGreater(seconds, 0)
+                    waits.append(seconds)
+                    clock[0] += seconds
+                    if clock[0] >= ready_after:
+                        self.combo.props[30045] = 'N'
+                with patch.object(live, 'VALUE_SETTLE_SECONDS', .35), \
+                     patch.object(live.time, 'monotonic', side_effect=lambda: clock[0]), \
+                     patch.object(live.time, 'sleep', side_effect=sleep):
+                    result = self.run_action(value='N')
+                self.assertEqual(result['status'], 'verified')
+                self.assertAlmostEqual(sum(waits), expected_wait)
+                self.assertLessEqual(len(waits), 3)
+                self.assertEqual(self.calls, [(self.combo, 'SetValue', 'N')])
+
+    def test_value_settling_remains_bounded_and_never_rewrites_unknown_or_wrong_value(self):
+        for observed, expected in (('old', 'mismatch'), (None, 'delivered_unverified')):
+            with self.subTest(observed=observed):
+                self.combo.props[30045] = observed
+                self.calls.clear()
+                clock, waits = [0.0], []
+                def sleep(seconds):
+                    waits.append(seconds)
+                    clock[0] += seconds
+                with patch.object(live, 'VALUE_SETTLE_SECONDS', .35), \
+                     patch.object(live.time, 'monotonic', side_effect=lambda: clock[0]), \
+                     patch.object(live.time, 'sleep', side_effect=sleep):
+                    result = self.run_action(value='N')
+                self.assertEqual(result['status'], expected)
+                self.assertAlmostEqual(sum(waits), .35)
+                self.assertLessEqual(len(waits), 3)
+                self.assertEqual(self.calls, [(self.combo, 'SetValue', 'N')])
+
+    def test_settling_stops_if_the_target_changes_after_delivery(self):
+        def changed(_seconds):
+            self.combo.parent = Element(50032)
+        with patch.object(live, 'VALUE_SETTLE_SECONDS', .35), \
+             patch.object(live.time, 'sleep', side_effect=changed) as wait:
+            result = self.run_action(value='N')
+        self.assertEqual((result['status'], result['input_dispatched']), ('delivered_unverified', True))
+        self.assertEqual(self.calls, [(self.combo, 'SetValue', 'N')])
+        wait.assert_called_once()
+
+    def test_slow_readback_guard_leaves_no_additional_settle_wait(self):
+        clock = [0.0]
+        def guard():
+            if self.calls:
+                clock[0] += .5
+        with patch.object(live, 'VALUE_SETTLE_SECONDS', .35), \
+             patch.object(live.time, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(live.time, 'sleep') as wait:
+            result = self.run_action(value='N', guard=guard)
+        self.assertEqual(result['status'], 'mismatch')
+        self.assertEqual(self.calls, [(self.combo, 'SetValue', 'N')])
+        wait.assert_not_called()
+
     def test_replaced_target_after_write_is_not_verified_or_retried(self):
         checks = []
         def guard():

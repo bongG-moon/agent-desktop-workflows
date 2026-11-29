@@ -121,6 +121,13 @@ class WindowRoutes:
                 return []
             return [row for row in rows if row['title'] == spec['title'] and row['pid'] == opener.pid
                     and self.app.bridge.owned(row['hwnd'], opener.hwnd)]
+        if spec.get('related') and (opener := self.openers.get(spec['after_step'])) is not None:
+            # The opener baseline and later resolution must use the same scope.
+            # Same-process windows already satisfy related(); only other process
+            # instances need an ownership/descendant lookup before selection.
+            from capture_windows import related
+            return [row for row in rows if row['title'] != spec['title'] or row['pid'] == opener.pid
+                    or related(self.app.bridge.Binding(row), opener)]
         return rows
 
     def describe_current(self, spec, found):
