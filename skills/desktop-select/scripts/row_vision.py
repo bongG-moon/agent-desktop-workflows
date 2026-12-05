@@ -46,7 +46,7 @@ def _window_rect(binding):
     return [r.left, r.top, r.right - r.left, r.bottom - r.top]
 
 
-def _row_layout(binding, *, include_viewport=False):
+def _row_layout(binding, *, include_viewport=False, on_foreign=None):
     """Enumerate full visible row peers; skip clipped and protected content."""
     window = _window_rect(binding)
     rows, protected = [], []
@@ -61,10 +61,13 @@ def _row_layout(binding, *, include_viewport=False):
             count += 1
             if count > 2500 or depth > 26:
                 _reject('row_tree_incomplete')
-            if uia.pid(e) != binding.pid or uia.secure(e):
+            foreign = uia.pid(e) != binding.pid
+            if foreign or uia.secure(e):
                 rect = _bounds(uia, e)
                 if rect[2] and rect[3]:
                     protected.append(rect)
+                    if foreign and on_foreign:
+                        on_foreign(uia, e)
                 elif e.property(30022) is not True:
                     _reject('row_protected_bounds_unknown')
                 continue

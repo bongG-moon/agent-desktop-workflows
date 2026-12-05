@@ -62,6 +62,14 @@ def _texture(pixels):
 def validate_spec(spec):
     if spec == NOTEPAD_FIND_NEXT:
         return spec
+    if isinstance(spec, dict) and spec.get('surface') == 'uia-control-point':
+        import control_lookup
+        _require(set(spec) == {'surface', 'selector', 'point'} and isinstance(spec['selector'], dict)
+                 and 'parent' in spec['selector'] and isinstance(spec['point'], list) and len(spec['point']) == 2
+                 and all(type(value) is int and 0 <= value <= 10000 for value in spec['point']),
+                 'invalid_control_point')
+        control_lookup._selector(spec['selector'])
+        return spec
     if isinstance(spec,dict) and spec.get('surface')=='win32-toolbar-glyph':
         from toolbar_button import decoded
         decoded(spec)
@@ -327,11 +335,38 @@ def _read_only_document(element):
             and element.property(30046) is True and element.property(30149) is not True)
 
 
+def _control_point(binding, spec, *, exposed=False):
+    """Resolve the demonstrated position in the unique live control without capturing pixels."""
+    import control_lookup
+    import provider_visibility
+    validate_spec(spec)
+    window = vision._window_rect(binding)
+    with bridge.UIA() as uia:
+        root = uia.from_handle(binding.hwnd)
+        element = control_lookup.resolve(binding, uia, spec['selector'], root=root)
+        box = vision._bounds(uia, element)
+        _require(provider_visibility.visible(binding, uia, element, root) and vision._inside(box, _client_rect(binding))
+                 and min(box[2:]) > 0, 'control_point_not_visible')
+        point = [box[i] + round(spec['point'][i] * (box[i+2] - 1) / 10000) for i in range(2)]
+        if exposed:
+            native = bridge.window_from_point(*point)
+            _require(_hit_belongs(binding, native) and bridge.hwnd_pid(native) == binding.pid
+                     and bridge.root_window(bridge.foreground()) == binding.hwnd, 'visual_point_not_exposed')
+            actual = uia.from_point(*point)
+            _require(actual is not None and uia.same(actual, element) and not uia.secure(actual),
+                     'control_point_target_changed')
+    binding.check()
+    _require(vision._window_rect(binding) == window, 'visual_window_moved')
+    return dict(point=point, box=box, window=window)
+
+
 def observe(binding, spec):
     """Resolve from pixels belonging to this HWND without activating it."""
     if spec == NOTEPAD_FIND_NEXT:
         from notepad_find import locate
         return locate(binding)
+    if isinstance(spec, dict) and spec.get('surface') == 'uia-control-point':
+        return _control_point(binding, spec)
     if isinstance(spec,dict) and spec.get('surface')=='win32-toolbar-glyph':
         from toolbar_button import observe as observe_button
         return observe_button(binding,spec)
@@ -397,8 +432,10 @@ def execute(binding, spec, guard, *, read_only=False, background_only=False, fir
                 if error.code != 'visual_target_not_found' or remaining <= 0:
                     raise
                 time.sleep(min(.4, remaining))
+        control_point = spec.get('surface') == 'uia-control-point'
         if read_only:
-            return dict(status='observed', input_dispatched=False, target_resolution='unique_visual_match')
+            return dict(status='observed', input_dispatched=False,
+                        target_resolution='unique_child_control' if control_point else 'unique_visual_match')
         import row_action
         with coordination.desktop_input():
             guard()
@@ -406,11 +443,11 @@ def execute(binding, spec, guard, *, read_only=False, background_only=False, fir
             guard()
             bridge._combo_surface(binding)
             tick = row_action._input_tick()
-            current = current_target()
+            current = found if control_point else current_target()
             point, box = current['point'], current['box']
             _require(found['window'] == current['window'] and found['point'] == point,
                      'visual_target_changed_before_input')
-            if spec != NOTEPAD_FIND_NEXT:
+            if spec != NOTEPAD_FIND_NEXT and not control_point:
                 with bridge.UIA() as uia:
                     shown = _safe_patch(binding, uia, box, point, exposed=True, gesture=spec.get('gesture'))
                     if 'toolbar' in current:
@@ -420,7 +457,9 @@ def execute(binding, spec, guard, *, read_only=False, background_only=False, fir
                 before_input(point)
             guard()
             bridge._combo_surface(binding)
-            if spec == NOTEPAD_FIND_NEXT:
+            if control_point:
+                _require(_control_point(binding, spec, exposed=True) == current, 'control_point_target_changed')
+            elif spec == NOTEPAD_FIND_NEXT:
                 from notepad_find import locate
                 exposed = locate(binding, exposed=True)
                 _require(all(exposed[key] == current[key] for key in ('point', 'window', 'overlay')),
@@ -456,13 +495,16 @@ def execute(binding, spec, guard, *, read_only=False, background_only=False, fir
                 diagnostic=('visual_double_click_dispatched' if gesture == 'double-click' else 'visual_click_dispatched')
                 if delivered else result.get('diagnostic','visual_click_delivery_uncertain'),
                 input_dispatched=result.get('input_dispatched'), input_mode='physical_pointer', physical_input=True,
+                **({'target_resolution': 'unique_child_control'} if control_point else {}),
                 **{'screen_point' if delivered else 'attempted_screen_point': list(point)},
                 effect_verification='unverified', verification_scope='click_delivery', business_commit='not_verified',
                 **({'gesture': gesture} if gesture == 'double-click' else {}))
 
 
 class HoverTracker(threading.Thread):
-    """Sample just the pointed target before click. Hook callbacks only copy references."""
+    """Sample the pointed target on hover or, on a known painted receiver, before delivery."""
+    PRESS_BUDGET = .15
+
     def __init__(self, binding):
         super().__init__(name='DesktopSelectVisualSampler', daemon=True)
         self.binding = binding
@@ -470,12 +512,28 @@ class HoverTracker(threading.Thread):
         self.latest = None
         self.cutoff = 0.
         self.pinned = deque(maxlen=4)
+        self.paint_receivers = frozenset()
+        self.press_busy = threading.Lock()
 
-    def _sample(self, uia):
+    def remember_renderer(self, uia, element):
+        """Reuse foreign peers already encountered by the recorder's row sampler."""
+        try:
+            if element.property(30010) is not False or not safe_provider(self.binding, uia, element):
+                return
+            hwnd = bridge.normalize_hwnd(element.property(30020))
+            parent = bridge.normalize_hwnd(bridge.user32.GetAncestor(hwnd, 1))
+            if (parent not in self.paint_receivers and len(self.paint_receivers) < 32
+                    and native_child(self.binding, parent, self.binding.pid)
+                    and not bridge.user32.IsWindowEnabled(hwnd) and bridge.user32.IsWindowEnabled(parent)):
+                self.paint_receivers = self.paint_receivers | {parent}
+        except (bridge.BridgeError, OSError):
+            return
+
+    def _sample(self, uia, press_point=None, *, deadline=None):
         binding = self.binding
         if bridge.root_window(bridge.foreground()) != binding.hwnd:
             return None
-        point = tuple(bridge.cursor())
+        point = tuple(bridge.cursor()) if press_point is None else press_point
         window = vision._window_rect(binding)
         hit = bridge.window_from_point(*point)
         if hit and bridge.window_class(hit).casefold()=='toolbarwindow32':
@@ -490,11 +548,15 @@ class HoverTracker(threading.Thread):
         hit = _safe_patch(binding, uia, box, point, exposed=True, gesture='double-click', data_surface=data_surface,
                           client=client)
         start = time.monotonic()
+        if deadline is not None and (start >= deadline or self.stopping.is_set()):
+            return None
         pixels = vision._frame(binding, window, crop=box)
+        if deadline is not None and (time.monotonic() >= deadline or self.stopping.is_set()):
+            return None
         rgb = vision._rgb((box, (), pixels), box)
         _require(_texture(rgb), 'visual_target_lacks_detail')
         end = time.monotonic()
-        if point != tuple(bridge.cursor()) or hit != bridge.window_from_point(*point):
+        if (press_point is None and point != tuple(bridge.cursor())) or hit != bridge.window_from_point(*point):
             return None
         # Recheck input protection on the same UIA region before keeping pixels.
         _safe_patch(binding, uia, box, point, exposed=True, gesture='double-click', data_surface=data_surface)
@@ -547,19 +609,52 @@ class HoverTracker(threading.Thread):
             last = point
 
     def pin_down(self, event):
-        sample = self.latest
-        if (sample is None or not (event.get('scope_proven') or event.get('visual_embedded') is True)
+        if (not (event.get('scope_proven') or event.get('visual_embedded') is True)
                 or event.get('action') != 'click'
-                or event.get('window') != self.binding.hwnd or sample[0] <= self.cutoff
-                or not 0 <= event['at']-sample[1] <= .65 or event.get('hit_window') != sample[2]):
+                or event.get('window') != self.binding.hwnd):
             return
         x, y = event['x'], event['y']
-        box, point = sample[3:5]
-        if (max(abs(x-point[0]), abs(y-point[1])) <= 8 and
-                box[0] <= x < box[0]+box[2] and box[1] <= y < box[1]+box[3]):
-            self.pinned.append((event['token'], event['at'], sample[5], [x-box[0], y-box[1]]))
-            return True
+        sample = self.latest
+        if (sample is not None and sample[0] > self.cutoff and 0 <= event['at']-sample[1] <= .65
+                and event.get('hit_window') == sample[2]):
+            box, point = sample[3:5]
+            if (max(abs(x-point[0]), abs(y-point[1])) <= 8 and
+                    box[0] <= x < box[0]+box[2] and box[1] <= y < box[1]+box[3]):
+                self.pinned.append((event['token'], event['at'], sample[5], [x-box[0], y-box[1]]))
+                return True
+        if event.get('hit_window') in self.paint_receivers:
+            return self._pin_paint_press(event, (x, y))
         return False
+
+    def _pin_paint_press(self, event, point):
+        # No pre-hover at the point. Only this native renderer gets a bounded
+        # synchronous chance to sample before the hook releases the real press.
+        deadline = event['at'] + self.PRESS_BUDGET
+        if time.monotonic() >= deadline or not self.press_busy.acquire(False):
+            return False
+        finished = threading.Event()
+        found = []
+
+        def collect():
+            try:
+                with bridge.UIA() as uia:
+                    if time.monotonic() < deadline:
+                        found.append(self._sample(uia, point, deadline=deadline))
+            except (bridge.BridgeError, OSError, ValueError):
+                pass
+            finally:
+                self.press_busy.release()
+                finished.set()
+
+        threading.Thread(target=collect, name='DesktopSelectPaintPress', daemon=True).start()
+        if not finished.wait(max(0, deadline-time.monotonic())) or time.monotonic() > deadline:
+            return False
+        sample = found[0] if found else None
+        if (not sample or self.stopping.is_set() or sample[2] != event['hit_window'] or sample[4] != point
+                or self.cutoff >= event['at']):
+            return False
+        self.pinned.append((event['token'], event['at'], sample[5], list(sample[5]['offset'])))
+        return True
 
     def before(self, event):
         for token, when, spec, offset in reversed(tuple(self.pinned)):

@@ -306,6 +306,8 @@ def _keyboard_action(binding, uia, element, node, *, still_valid, keys=None):
             tick = _input_tick()
             initial = None if is_submit else uia.focused()
             already_focused = initial is not None and uia.same(element, initial)
+            if 'focused_class' in node:
+                _require(already_focused, 'focused_editor_changed')
             if (not already_focused and initial is not None and node['role'] == 'combobox'
                     and uia.pid(initial) == binding.pid and uia.within(initial, element)):
                 chain = control_lookup.ancestry(uia, initial, root, pid=binding.pid)
@@ -339,6 +341,11 @@ def _keyboard_action(binding, uia, element, node, *, still_valid, keys=None):
             if is_submit:
                 _require(latest.property(30043) is True and latest.property(30046) is False,
                          'submit_focus_not_editable')
+            if keys == 'Delete':
+                _require(latest.property(30046) is not True, 'key_target_readonly')
+            if 'focused_class' in node:
+                editor = control_lookup.focused_editor(binding, uia, node, active=True, root=root)
+                _require(uia.same(editor, latest), 'focused_editor_changed')
             sequence = [(key, False) for key in codes] + [(key, True) for key in reversed(codes)]
             events = _key_inputs(sequence)
             idle()
@@ -377,7 +384,7 @@ def execute(binding, uia, element, node, action, value=None, *, still_valid, jus
             return _receipt('blocked', 'unavailable', 'submit_value_not_allowed', None, False, False)
         return submit(binding, uia, element, node, still_valid=still_valid)
     if action == 'press-key':
-        if not key_chords.virtual_keys(value):
+        if not key_chords.virtual_keys(value) or not key_chords.allowed_target(value, node):
             return dict(status='blocked', diagnostic='invalid_key_chord', input_mode='physical_keyboard',
                         physical_input=False, input_dispatched=False)
         return _keyboard_action(binding, uia, element, node, still_valid=still_valid, keys=value)

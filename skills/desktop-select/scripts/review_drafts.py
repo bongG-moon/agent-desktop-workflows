@@ -1,7 +1,5 @@
 """Persist the recorder's editable form when it cannot yet be a replayable task."""
-from contextlib import contextmanager
 from copy import deepcopy
-import os
 
 import learned_tasks as tasks
 
@@ -287,21 +285,51 @@ def receipt(doc, status):
                 input_dispatched=False)
 
 
-@contextmanager
 def _edit_lock(directory):
     # Editors may review the same draft for minutes. Serialize only the on-disk
     # compare-and-replace. OS locks are released even if an editor exits abruptly.
-    path = tasks._directory(directory) / '.recording-review.lock'
-    tasks._deny_redirect(path)
-    with path.open('a+b') as handle:
-        if os.name == 'nt':
-            import msvcrt
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
+    return tasks._store_lock(tasks._directory(directory) / '.recording-review.lock')
+
+
+def name_error(error):
+    if getattr(error, 'code', None) == 'recording_name_reserved':
+        return f'“{error.display_name}” 녹화가 이전 실행과 연결할 때 사용하는 이름입니다. 다른 이름을 입력하세요.'
+    return {
+        'invalid_task_name': '이름은 1~100자로 입력하세요. 앞뒤 공백, 끝의 마침표, 파일 이름에 쓸 수 없는 문자는 제외하세요.',
+        'task_already_exists': '이미 사용 중인 녹화 이름입니다. 다른 이름을 입력하세요.',
+        'task_not_found': '녹화를 찾을 수 없습니다. 목록을 새로 고쳐 주세요.',
+        'recording_name_changed': '다른 창에서 이름을 변경했습니다. 목록을 새로 고쳐 주세요.',
+        'recording_draft_changed': '다른 창에서 녹화를 수정했습니다. 다시 열어 주세요.',
+        'invalid_recording_names': '저장된 녹화 이름 목록을 읽을 수 없습니다.',
+    }.get(getattr(error, 'code', None), '녹화 이름을 저장할 수 없습니다. 잠시 후 다시 시도하세요.')
+
+
+def rename_recording(old_name, new_name, directory=None, *, expected_key=None):
+    """Change a public title without invalidating the recording's evidence or trial history."""
+    directory = tasks._directory(directory)
+    new_name = tasks._name(new_name)
+    if not directory.is_dir():
+        raise tasks.TaskError('task_not_found')
+    try:
+        with tasks._store_lock(directory / '.recording-names.lock'):
+            key = tasks.read_document(old_name, directory)['name']
+            names = tasks._recording_names(directory)
+            current = names.get(key, key)
+            if ((expected_key is not None and key != expected_key)
+                    or current.casefold() != old_name.casefold()):
+                raise tasks.TaskError('recording_name_changed')
+            if new_name == current:
+                return current
+            if new_name.casefold() not in (key.casefold(), current.casefold()):
+                tasks.check_new_task(new_name, directory)
+            if new_name == key:
+                names.pop(key, None)
+            else:
+                names[key] = new_name
+            tasks._publish_json(directory / '.recording-names', names, replace=True)
+            return new_name
+    except OSError as error:
+        raise tasks.TaskError('task_store_unavailable') from error
 
 
 class ReviewStorage:
@@ -321,15 +349,35 @@ class ReviewStorage:
             if current['exe'].casefold() != exe.casefold() or current['window'] != title:
                 raise tasks.TaskError('recorded_window_mismatch')
         self.previous = current
+        self.original_title = tasks.display_name(current['name'], directory) if current is not None else None
+        if self.original_title is not None:
+            self.name = self.original_title
         self.source = source
         self.saved_plan = None
 
+    def select_name(self, name):
+        """Change only this editor's destination. Validate again at final publication."""
+        tasks._name(name)
+        if self.original_title is not None and name.casefold() == self.original_title.casefold():
+            self.name = self.original_title
+        else:
+            tasks.check_new_task(name, self.directory)
+            self.name = name
+        return self.name
+
+    @property
+    def _document_name(self):
+        return self.previous['name'] if self.name == self.original_title else self.name
+
     def _write(self, document):
-        if self.previous is None:
+        if self.previous is None or document['name'] != self.previous['name']:
             return tasks._write_document(document, self.directory)
         try:
-            with _edit_lock(self.directory):
-                if tasks.read_document(self.name, self.directory) != self.previous:
+            directory = tasks._directory(self.directory)
+            with _edit_lock(directory), tasks._store_lock(directory / '.recording-names.lock'):
+                if tasks.display_name(self.previous['name'], directory) != self.original_title:
+                    raise tasks.TaskError('recording_name_changed')
+                if tasks.read_document(self.previous['name'], self.directory) != self.previous:
                     raise tasks.TaskError('recording_draft_changed')
                 return tasks._write_document(document, self.directory, replace_review=True)
         except OSError as error:
@@ -343,13 +391,13 @@ class ReviewStorage:
         return deepcopy(self.previous['rows']) if self.previous is not None else None
 
     def save_draft(self, rows, diagnostic, step_number):
-        document = validate(dict(kind=KIND, schema=1, name=self.name, exe=self.exe, window=self.title,
+        document = validate(dict(kind=KIND, schema=1, name=self._document_name, exe=self.exe, window=self.title,
                                  rows=rows, diagnostic=diagnostic, step_number=step_number))
         self._write(document)
         return receipt(document, 'recorded')
 
     def save_recording(self, steps):
-        plan = tasks.from_recording(self.name, self.exe, self.title, steps)
+        plan = tasks.from_recording(self._document_name, self.exe, self.title, steps)
         if self.previous is None:
             tasks.save_task(plan, self.directory)
         else:

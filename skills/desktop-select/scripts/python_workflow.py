@@ -73,8 +73,10 @@ def text(value, limit=1000):
             and not any(ord(c) < 32 for c in value))
 
 
-def validate_selector(selector):
-    if isinstance(selector, dict) and 'query' in selector:
+def validate_selector(selector, *, key_target=False):
+    if key_target and isinstance(selector, dict) and 'focused_class' in selector:
+        lookup.validate_focused_editor(selector)
+    elif isinstance(selector, dict) and 'query' in selector:
         need(not set(selector) - {'query', 'role', 'within'} and text(selector['query'])
              and selector.get('role') in app.bridge.ROLES.values()
              and ('within' not in selector or text(selector['within'])), 'invalid_semantic_selector')
@@ -112,6 +114,8 @@ def semantic_match(binding, uia, root, selector, *, observation=False):
 
 
 def resolve_step(binding, uia, root, selector, *, observation_label=None):
+    if 'focused_class' in selector:
+        return lookup.focused_editor(binding, uia, selector, root=root), selector, None
     if 'query' in selector:
         if observation_label:
             return semantic_match(binding, uia, root, selector, observation=True)
@@ -125,7 +129,9 @@ def resolve_step(binding, uia, root, selector, *, observation_label=None):
 
 
 def revalidate_step(binding, uia, root, selector, stable, proof, element):
-    if stable is not None:
+    if 'focused_class' in selector:
+        current = lookup.focused_editor(binding, uia, selector, root=root)
+    elif stable is not None:
         current = lookup.resolve(binding, uia, stable, root=root)
     else:
         current, _, _ = semantic_match(binding, uia, root, selector)
@@ -235,10 +241,16 @@ def validate(recipe):
             continue
         need(not set(step) - {'action', 'selector', 'value', 'parameter', 'label', 'command_name', 'field_label', 'popup',
                               'grounding_text', 'allow_option_select', 'verify_closed', 'result_column',
-                              'result_adapter', 'keys'}, 'unknown_step_field')
+                              'result_adapter', 'keys', 'hosted_window'}, 'unknown_step_field')
         observation = step.get('action') in input_policy.VALUE_OBSERVATIONS
         need(observation or step.get('action') in ('set-value', 'invoke', 'submit', 'press-key', 'choose-item'), 'unsupported_workflow_action')
         need('keys' not in step or step['action'] == 'press-key', 'unexpected_key_chord')
+        if 'hosted_window' in step:
+            from hosted_control import valid
+            selector = step.get('selector')
+            need(step['action'] == 'invoke' and isinstance(selector, dict) and selector.get('role') == 'button'
+                 and ('automation_id' in selector or 'name' in selector) and valid(step['hosted_window']),
+                 'invalid_hosted_window')
         if 'verify_closed' in step:
             need(step['verify_closed'] is True and step['action'] == 'invoke'
                  and ('popup' in step or 'window_context' in raw), 'invalid_close_verification')
@@ -264,7 +276,7 @@ def validate(recipe):
                  and ('automation_id' in counter or 'name' in counter), 'invalid_result_count_selector')
             lookup._selector(counter)
         if not ('result_column' in step and selector == {'role': 'table'}):
-            validate_selector(selector)
+            validate_selector(selector, key_target=step['action'] == 'press-key')
         if observation:
             need('anchor' not in selector, 'named_observation_target_required')
             need('result_column' in step or selector['role'] in OBSERVABLE_FIELDS, 'invalid_observation_role')
@@ -296,7 +308,7 @@ def validate(recipe):
             need(selector['role'] in ('combobox', 'textfield')
                  and 'value' not in step and 'parameter' not in step, 'invalid_submit')
         elif step['action'] == 'press-key':
-            need(key_chords.virtual_keys(step.get('keys')) and selector['role'] in key_chords.TARGET_ROLES
+            need(key_chords.virtual_keys(step.get('keys')) and key_chords.allowed_target(step.get('keys'), selector)
                  and 'value' not in step and 'parameter' not in step, 'invalid_key_chord')
         elif step['action'] == 'choose-item':
             need(selector['role'] in ('listitem', 'treeitem', 'tab')
@@ -1655,19 +1667,23 @@ def run(recipe, overrides=None, *, read_only=False, hwnd=None, allow_recorded_se
                     if background_only and not read_only:
                         input_policy.window_ready(surface)
                     selector = step['selector']
+                    control, client = surface, uia
+                    if 'hosted_window' in step:
+                        from hosted_control import bind as bind_hosted
+                        control, client = bind_hosted(surface, uia, step['hosted_window'])
                     if observation:
                         expected = values.get(step.get('parameter','').casefold(), step.get('value'))
                         receipt = lookup_observation(surface, uia, step, expected, lambda: check_target(surface, popup),
                                                      read_only=read_only, wait_seconds=RESULT_VISUAL_TIMEOUT if after_query else 0)
                     else:
-                        root = uia.from_handle(surface.hwnd)
+                        root = client.from_handle(control.hwnd)
                     if not observation and not read_only and 'anchor' in selector:
                         # Resolve the relative position in this window's UIA
                         # subtree. A covering application need not lose focus.
                         anchor_proof = lookup.bind_anchored(surface, uia, selector, root=root)
                         element, stable, resolution = anchor_proof.element, None, None
                     elif not observation:
-                        element, stable, resolution = resolve_step(surface, uia, root, selector)
+                        element, stable, resolution = resolve_step(control, client, root, selector)
                     if step.get('grounding_text'):
                         need('Click' in uia.actions(element), 'workflow_pattern_unavailable')
                     need('command_name' not in step or element.property(30005) == step['command_name'],
@@ -1699,7 +1715,7 @@ def run(recipe, overrides=None, *, read_only=False, hwnd=None, allow_recorded_se
                             if background_only:
                                 input_policy.window_ready(surface)
                             current = (anchor_proof.revalidate() if anchor_proof is not None else
-                                       revalidate_step(surface, uia, root, selector, stable, resolution, element))
+                                       revalidate_step(control, client, root, selector, stable, resolution, element))
                             need('command_name' not in step or current.property(30005) == step['command_name'],
                                  'command_name_changed')
                             if step.get('field_label'):
@@ -1719,7 +1735,8 @@ def run(recipe, overrides=None, *, read_only=False, hwnd=None, allow_recorded_se
                                      if step['action'] == 'set-value' else
                                      'choose' if step['action'] == 'choose-item' else step['action'])
                         try:
-                            receipt = live.execute(surface, uia, element, {'role': selector['role']}, operation,
+                            node = selector if 'focused_class' in selector else {'role': selector['role']}
+                            receipt = live.execute(control, client, element, node, operation,
                                                    value, still_valid=check, just_resolved='automation_id' in selector)
                             if after_key:
                                 key_settled_at = time.monotonic() + after_key
@@ -2145,7 +2162,7 @@ def _literal_recorded_targets(recipe):
     """A compiled recording needs no discovery for identities it already carries."""
     def concrete(selector):
         return (isinstance(selector, dict) and 'query' not in selector
-                and any(key in selector for key in ('automation_id', 'name', 'anchor'))
+                and any(key in selector for key in ('automation_id', 'name', 'anchor', 'focused_class'))
                 and all(concrete(parent) for parent in selector.get('ancestors', ())))
     for step in recipe['steps']:
         if 'grounding_text' in step:

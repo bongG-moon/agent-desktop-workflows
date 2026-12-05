@@ -1,11 +1,19 @@
 ---
 name: desktop-select
-description: Windows 업무 창의 작업을 녹화하고 저장한 녹화를 시험, 보정하거나 반복 업무 스킬로 등록할 때 사용한다. 등록 업무 실행과 입력란, 콤보, 메뉴, Excel 내보내기도 지원한다.
+description: Windows 업무 창을 녹화하고 저장된 녹화 목록을 열 때 사용한다. 녹화 편집, 시험 재생, 반복 업무 등록과 실행, Excel 내보내기도 지원한다.
 ---
 
 # Desktop Select
 
 요청한 명령을 첫 셸 호출로 실행한다. 창과 입력 가능 여부는 실행기가 확인한다. 일반 실행 전후에 도움말, 소스, 파일 목록이나 `inspect`를 따로 조회하지 않는다. 아래 `${CLAUDE_SKILL_DIR}`는 이 파일이 있는 폴더다. Codex와 AX Workspace는 해당 경로를 직접 넣는다. 스크립트는 `python -X utf8 -B`로 실행한다.
+
+## 저장된 녹화 보기
+
+“녹화한 LIST 보여줘”, “녹화한 거 보여줘”처럼 저장된 녹화를 보려는 요청은 아래 명령 한 번으로 **녹화 관리 창**을 연다. 여기서 녹화를 선택해 수정하거나 재생할 수 있다. 사용자가 채팅에 이름만 적어 달라고 명시하면 `library` 대신 `tasks`를 실행한다.
+
+```
+python -X utf8 -B "${CLAUDE_SKILL_DIR}/scripts/desktop_select.py" library
+```
 
 ## 녹화 시작
 
@@ -34,4 +42,4 @@ python -X utf8 -B "${CLAUDE_SKILL_DIR}/scripts/desktop_select.py" try-recording 
 
 실행 결과는 영수증에서 읽는다. `verified`는 기대 상태를 확인했다는 뜻이다. `delivered_unverified`는 입력 전달까지만 확인한 상태이고, `uncertain`은 현재 효과를 확인해야 한다. 불확실한 입력이나 이미 한 조회를 다시 보내지 않는다. 파일 생성은 `verified_outputs`로 보고한다. `no_interactive_desktop`이면 `desktop_check.reason`에 따라 실행 세션과 잠금 상태를 확인한다.
 
-저장 목록을 창에서 보고 수정하려면 설치 폴더의 `Start.cmd`를 실행한다. 채팅으로 목록만 볼 때는 `tasks`, 단계 조회는 `show --task "<작업명>"`, 편집은 `review --task "<작업명>" --edit`를 쓴다. 등록 없는 직접 조작은 [입력란과 명령](references/host-details.md), 이미지가 필요한 중단은 [관찰 순서](references/host-details.md#관찰-순서), 캡처 보관 위치는 `storage`의 `capture_storage`를 사용한다. 업무 데이터와 화면은 허용된 범위에서만 사용한다.
+특정 녹화의 단계 조회는 `show --task "<작업명>"`, 편집은 `review --task "<작업명>" --edit`를 쓴다. 등록 없는 직접 조작은 [입력란과 명령](references/host-details.md), 이미지가 필요한 중단은 [관찰 순서](references/host-details.md#관찰-순서), 캡처 보관 위치는 `storage`의 `capture_storage`를 사용한다. 업무 데이터와 화면은 허용된 범위에서만 사용한다.

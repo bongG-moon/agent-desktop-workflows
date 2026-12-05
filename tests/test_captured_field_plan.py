@@ -27,6 +27,17 @@ def field(action='set-value'):
 
 
 class CapturedPlanTests(unittest.TestCase):
+    def test_edit_key_description_must_match_one_witnessed_gesture(self):
+        select_all = dict(field('press-key'), keys='Ctrl+A')
+        delete = dict(field('press-key'), keys='Delete')
+        for step, sentence in ((select_all, 'CTRL+A 키보드 입력'), (delete, 'Del 키 누르기'),
+                               (delete, 'DEL눌러서 삭제')):
+            self.assertEqual(tasks.compile_instruction(step, sentence)['mode'], 'recorded', sentence)
+        compound = 'CTRL+A 키보드 입력 및 DEL눌러서 삭제'
+        for step in (select_all, delete):
+            self.assertEqual(tasks.compile_instruction(step, compound)['mode'], 'draft')
+        self.assertEqual(tasks.compile_instruction(select_all, 'Ctrl+A 눌러서 삭제')['mode'], 'draft')
+
     def test_shortcut_keeps_the_demonstrated_key_and_focus_through_save_and_child_window(self):
         import capture_trail
         import teach_capture

@@ -3,6 +3,8 @@ from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 import sys
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -145,6 +147,60 @@ class VisualTargets(unittest.TestCase):
             rejected = visual.execute(binding,spec,lambda:None,reviewed_point=[235,162],before_input=proof)
             self.assertEqual(rejected['diagnostic'],'visual_target_changed_before_input')
             send.assert_not_called()
+
+    def test_only_known_paint_receiver_can_sample_on_press_without_a_hover(self):
+        tracker = visual.HoverTracker(SimpleNamespace(hwnd=2))
+        spec = visual.from_frame(self.window, image((35,42)), (235,162))
+        event = dict(kind='down', token=4, at=time.monotonic(), scope_proven=True,
+                     action='click', window=2, hit_window=3, x=235, y=162)
+        tracker.paint_receivers = frozenset({3})
+        with mock.patch.object(visual.bridge, 'UIA', return_value=nullcontext('uia')), \
+             mock.patch.object(tracker, '_sample', return_value=(0,0,3,None,(235,162),spec)) as sample:
+            self.assertFalse(tracker.pin_down(dict(event, hit_window=44)))
+            sample.assert_not_called()
+            self.assertTrue(tracker.pin_down(event))
+            sample.assert_called_once_with('uia', (235,162), deadline=event['at'] + tracker.PRESS_BUDGET)
+        self.assertEqual(tracker.before(event), spec)
+
+    def test_timed_out_press_never_adopts_late_pixels_or_blocks_later_clicks(self):
+        tracker = visual.HoverTracker(SimpleNamespace(hwnd=2))
+        tracker.paint_receivers = frozenset({3})
+        tracker.PRESS_BUDGET = .025
+        event = dict(kind='down', token=4, at=time.monotonic(), scope_proven=True,
+                     action='click', window=2, hit_window=3, x=235, y=162)
+        sampling, release, returned = threading.Event(), threading.Event(), threading.Event()
+        def delayed(uia, point, *, deadline):
+            sampling.set()
+            release.wait(2)
+            returned.set()
+            return (0,0,3,None,point,dict(offset=[20,20]))
+        with mock.patch.object(visual.bridge, 'UIA', return_value=nullcontext('uia')), \
+             mock.patch.object(tracker, '_sample', side_effect=delayed) as sample:
+            try:
+                self.assertFalse(tracker.pin_down(event))
+                self.assertTrue(sampling.is_set())
+                self.assertFalse(tracker.pin_down(dict(event, token=5, at=time.monotonic())))
+                self.assertEqual(sample.call_count, 1)
+            finally:
+                release.set()
+            self.assertTrue(returned.wait(1))
+        self.assertIsNone(tracker.before(event))
+        self.assertFalse(tracker.pinned)
+
+    def test_slow_press_protection_check_cannot_start_a_capture_after_the_hook_deadline(self):
+        tracker = visual.HoverTracker(SimpleNamespace(hwnd=2))
+        with (mock.patch.object(visual.bridge, 'foreground', return_value=2),
+              mock.patch.object(visual.bridge, 'root_window', return_value=2),
+              mock.patch.object(visual.bridge, 'window_from_point', return_value=3),
+              mock.patch.object(visual.bridge, 'window_class', return_value='Canvas'),
+              mock.patch.object(visual.vision, '_window_rect', return_value=self.window),
+              mock.patch.object(visual, '_client_rect', return_value=self.window),
+              mock.patch.object(visual, '_safe_patch', return_value=3) as safety,
+              mock.patch.object(visual.time, 'monotonic', return_value=11),
+              mock.patch.object(visual.vision, '_frame') as frame):
+            self.assertIsNone(tracker._sample(object(), (235,162), deadline=10))
+            safety.assert_called_once()
+            frame.assert_not_called()
 
     def test_click_pins_only_contemporary_pre_down_crop_and_respects_other_input(self):
         tracker = visual.HoverTracker(SimpleNamespace(hwnd=2))

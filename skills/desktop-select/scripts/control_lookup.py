@@ -5,6 +5,7 @@ entire ancestor chain is proven to belong to the selected, unprotected window.
 The Windows bridge stays pinned; these adapters use its COM lifetime handling.
 """
 import ctypes as C
+from ctypes import wintypes as W
 from copy import deepcopy
 import math
 import threading
@@ -24,6 +25,68 @@ def _need(condition, code):
 
 def _text(value):
     return isinstance(value, str) and bool(value.strip()) and '\0' not in value and len(value) <= 1000
+
+
+class GuiThreadInfo(C.Structure):
+    _fields_ = [('size', W.DWORD), ('flags', W.DWORD), ('active', W.HWND), ('focus', W.HWND),
+                ('capture', W.HWND), ('menu', W.HWND), ('move', W.HWND), ('caret', W.HWND), ('rect', W.RECT)]
+
+
+def validate_focused_editor(selector):
+    _need(isinstance(selector, dict) and set(selector) == {'role', 'focused_class'}
+          and selector['role'] in ('textfield', 'document', 'group', 'custom')
+          and _text(selector['focused_class']) and len(selector['focused_class']) <= 255
+          and not any(ord(char) < 32 for char in selector['focused_class']), 'invalid_focused_editor')
+
+
+def _visible_class_children(hwnd, class_name):
+    matches = []
+    callback = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+
+    @callback
+    def visit(child, _):
+        if win.user32.IsWindowVisible(child) and win.window_class(child) == class_name:
+            matches.append(win.normalize_hwnd(child))
+        return len(matches) < 2
+
+    enumerate_children = C.WINFUNCTYPE(W.BOOL, W.HWND, callback, W.LPARAM)(('EnumChildWindows', win.user32))
+    enumerate_children(hwnd, visit, 0)
+    return matches
+
+
+def read_thread_info(thread=0):
+    state = GuiThreadInfo(size=C.sizeof(GuiThreadInfo))
+    # Other providers can use a different ctypes declaration on the same DLL.
+    read = C.WINFUNCTYPE(W.BOOL, W.DWORD, C.POINTER(GuiThreadInfo))(('GetGUIThreadInfo', win.user32))
+    return state if read(thread, C.byref(state)) else None
+
+
+def _has_native_caret(hwnd):
+    thread = win.user32.GetWindowThreadProcessId(hwnd, None)
+    state = read_thread_info(thread) if thread else None
+    return state is not None and win.normalize_hwnd(state.focus) == hwnd and win.normalize_hwnd(state.caret) == hwnd
+
+
+def focused_editor(binding, uia, selector, *, active=False, root=None):
+    """Use a unique visible native editor without reading its buffer as a name."""
+    validate_focused_editor(selector)
+    binding.check()
+    matches = _visible_class_children(binding.hwnd, selector['focused_class'])
+    _need(len(matches) == 1, 'focused_editor_ambiguous' if matches else 'focused_editor_missing')
+    hwnd = matches[0]
+    _need(hwnd != binding.hwnd and win.hwnd_pid(hwnd) == binding.pid and win.root_window(hwnd) == binding.hwnd
+          and win.user32.IsChild(binding.hwnd, hwnd), 'focused_editor_outside_window')
+    element = uia.from_handle(hwnd)
+    ancestry(uia, element, root if root is not None else uia.from_handle(binding.hwnd), pid=binding.pid)
+    _need(win.normalize_hwnd(element.property(30020)) == hwnd
+          and win.ROLES.get(element.property(30003)) == selector['role']
+          and element.property(30009) is True and element.property(30010) is True, 'focused_editor_changed')
+    if active:
+        _need(win.root_window(win.foreground()) == binding.hwnd and _has_native_caret(hwnd),
+              'focused_editor_caret_changed')
+        focus = uia.focused()
+        _need(focus is not None and uia.same(element, focus), 'focused_editor_changed')
+    return element
 
 
 def _roles(roles):
@@ -205,6 +268,16 @@ def _matches(element, identity):
 
 
 def _selector(selector):
+    if isinstance(selector, dict) and 'parent' in selector:
+        parent = selector['parent']
+        layout = selector.get('layout')
+        _need(not set(selector) - {'parent', 'role', 'layout'} and selector.get('role') in ('button', 'checkbox')
+              and ('layout' not in selector or isinstance(layout, list) and len(layout) == 4
+                   and all(type(value) is int and 0 <= value <= 10000 for value in layout))
+              and isinstance(parent, dict) and set(parent) <= {'automation_id', 'name', 'role', 'ancestors'},
+              'invalid_button_parent')
+        _selector(parent)
+        return []
     if isinstance(selector, dict) and 'anchor' in selector:
         _need(set(selector) == {'anchor', 'point', 'role', 'class_name'}
               and isinstance(selector['anchor'], dict) and 'anchor' not in selector['anchor']
@@ -235,6 +308,8 @@ def _selector(selector):
 def resolve(binding, uia, selector, root=None, *, distinguish=None):
     """Resolve an exact ID/name+role and nearest-first ancestor identities uniquely."""
     parents = _selector(selector)
+    if 'parent' in selector:
+        return _only_button(binding, uia, root, selector)
     if 'anchor' in selector:
         return _anchored(binding, uia, selector, root)
     binding.check()
@@ -269,6 +344,45 @@ def resolve(binding, uia, selector, root=None, *, distinguish=None):
         for element in candidates:
             if element is not root and element is not returned:
                 element.close()
+
+
+def relative_bounds(uia, parent, child):
+    from provider_visibility import inside
+    box, outer = uia.bounds(child), uia.bounds(parent)
+    if not inside(box, outer):
+        return None
+    return [round(v * 10000 / outer[size]) for v, size in
+            ((box['x'] - outer['x'], 'width'), (box['y'] - outer['y'], 'height'),
+             (box['width'], 'width'), (box['height'], 'height'))]
+
+
+def _only_button(binding, uia, root, selector):
+    """A unique unnamed Invoke control in an identified parent. Never infer a toggle."""
+    parent = resolve(binding, uia, selector['parent'], root=root)
+    children = []
+    chosen = None
+    try:
+        children.extend(uia.children(parent))
+        buttons = [child for child in children if child.property(30003) in (50000, 50002)]
+        _need(len(buttons) == 1, 'target_ambiguous' if buttons else 'target_missing')
+        button = buttons[0]
+        ancestry(uia, button, parent, pid=binding.pid)
+        if win.ROLES.get(button.property(30003)) != selector['role']:
+            # Some providers change a push button into a checkable button after
+            # its first activation. Require the same sole child and footprint.
+            _need(len(children) == 1 and 'layout' in selector
+                  and relative_bounds(uia, parent, button) == selector['layout'], 'target_role_changed')
+        _need(not button.property(30011) and not button.property(30005)
+              and button.property(30010) is True and button.property(30031) is True,
+              'target_changed')
+        chosen = button
+        return chosen
+    finally:
+        for child in children:
+            if child is not chosen:
+                child.close()
+        if parent is not root:
+            parent.close()
 
 
 def _point_target(binding, uia, anchor, window, selector, x, y):

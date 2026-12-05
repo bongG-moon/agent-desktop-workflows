@@ -12,7 +12,8 @@ _NAVIGATION = {
     0x25: 'Left', 0x26: 'Up', 0x27: 'Right', 0x28: 'Down',
 }
 _ARROWS = frozenset(range(0x25, 0x29))
-EXTENDED_KEYS = frozenset(range(0x21, 0x29))
+EXTENDED_KEYS = frozenset(range(0x21, 0x29)) | {0x2E}
+EDIT_KEYS = frozenset({'Ctrl+A', 'Delete'})
 _FUNCTIONS = {0x70 + index: f'F{index + 1}' for index in range(12)}
 _BASE_NAMES = {0x0D: 'Enter', 0x1B: 'Esc', **_NAVIGATION, **_FUNCTIONS}
 # Clipboard and editing shortcuts must not reapply an edit after the recorder
@@ -22,6 +23,14 @@ _CONTROL_DIGITS = range(0x30, 0x3A)
 _MODIFIERS = {'Ctrl': 0x11, 'Alt': 0x12, 'Shift': 0x10}
 _CODES = {name: code for code, name in _BASE_NAMES.items()}
 _CODES.update({chr(code): code for code in (*_CONTROL_LETTERS, *_CONTROL_DIGITS)})
+_CODES.update(A=0x41, Delete=0x2E)
+
+
+def allowed_target(keys, selector):
+    if not isinstance(selector, dict) or selector.get('role') not in TARGET_ROLES:
+        return False
+    return (keys != 'Delete' or selector['role'] in {'textfield', 'document'}
+            or 'focused_class' in selector)
 
 
 def from_vk(vk, *, ctrl=False, shift=False, alt=False, win=False):
@@ -30,6 +39,10 @@ def from_vk(vk, *, ctrl=False, shift=False, alt=False, win=False):
         return None
     if alt:
         return 'Alt+' + _NAVIGATION[vk] if vk in _ARROWS else None
+    if vk == 0x41:
+        return 'Ctrl+A' if ctrl and not shift else None
+    if vk == 0x2E:
+        return 'Delete' if not (ctrl or shift) else None
     if vk == 0x1B:
         return 'Esc' if not (ctrl or shift) else None
     if vk == 0x0D and not (ctrl or shift):

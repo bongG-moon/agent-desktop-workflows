@@ -256,6 +256,8 @@ def compile_plan(task, *, replacements=None):
             current['field_label'] = step['label']
         if step.get('command_name'):
             current['command_name'] = step['command_name']
+        if 'hosted_window' in step:
+            current['hosted_window'] = deepcopy(step['hosted_window'])
         if step['action'] in tasks.VALUE_ACTIONS:
             instruction = step.get('instruction', {})
             if instruction.get('mode') == 'fixed':

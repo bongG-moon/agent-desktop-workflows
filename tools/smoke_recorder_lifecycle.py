@@ -57,6 +57,14 @@ def exercise(skill, work, repeats):
                                 item, = tree.get_children()
                                 tree.selection_set(item)
                                 tree.event_generate('<<TreeviewSelect>>', when='now')
+                            if action in ('시작', '마치고 검토', '초안 저장'):
+                                entry = next(w for w in widgets if w.winfo_name() == 'recording_name'
+                                             and w.winfo_viewable())
+                                before, after = {'시작': (name, initial_name), '마치고 검토': (initial_name, during_name),
+                                                 '초안 저장': (during_name, final_name)}[action]
+                                assert entry.get() == before
+                                entry.delete(0, 'end')
+                                entry.insert(0, after)
                             actions.append(action)
                             button.invoke()
                         if len(actions) < len(steps):
@@ -68,13 +76,16 @@ def exercise(skill, work, repeats):
                 return root
 
             name = f'Lifecycle fixture {index}'
+            initial_name, during_name, final_name = f'새 업무 {index}', f'업무 시연 {index}', f'검토한 업무 {index}'
             with (patch.object(tk, 'Tk', create_root), patch.object(recorder_targets, 'inventory', return_value=rows),
                   patch.object(app, 'task_directory', return_value=work/'tasks'), redirect_stdout(StringIO()) as output):
                 receipt = app.record_application(None if manual else title, name)
             assert errors == [], errors
             assert len(interpreters) == 1, interpreters
             assert actions == steps and receipt['status'] == 'recorded', (actions, receipt)
-            assert (work/'tasks'/(name+'.json')).is_file()
+            assert receipt['task']['name'] == final_name
+            assert (work/'tasks'/(final_name+'.json')).is_file()
+            assert not any((work/'tasks'/(other+'.json')).exists() for other in (name, initial_name, during_name))
             events = [json.loads(line)['status'] for line in output.getvalue().splitlines()]
             expected = ['recorder_selection_required', 'recorder_ready'] if manual else ['recorder_ready']
             assert events[:len(expected)] == expected, events

@@ -1,5 +1,6 @@
 """A single short launch preserves recorder events and final local receipts."""
 import json
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import stat
@@ -33,6 +34,89 @@ class RecorderLaunchTests(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait(timeout=5)
+
+    def test_library_returns_on_visible_window_and_preserves_project_store(self):
+        bridge = Mock()
+        bridge.user32.IsIconic.return_value = False
+        with patch('coordination._lease', return_value=nullcontext()), \
+                patch.object(launcher, '_library_hwnd', side_effect=[None, 100]), \
+                patch.object(launcher, '_present_library', return_value=True), \
+                patch.object(launcher.subprocess, 'CREATE_NO_WINDOW', 8, create=True), \
+                patch.object(launcher.subprocess, 'Popen') as start, \
+                patch.dict(os.environ, DESKTOP_SELECT_STANDALONE='1'):
+            self.assertEqual(launcher.open_library(bridge),
+                             dict(status='library_open', reused=False, input_dispatched=False))
+        argv, = start.call_args.args
+        options = start.call_args.kwargs
+        self.assertEqual(Path(argv[-1]), Path(launcher.__file__).with_name('recorder_home.py'))
+        self.assertEqual(options['env']['DESKTOP_SELECT_TASK_DIR'], str(self.store))
+        self.assertNotIn('DESKTOP_SELECT_STANDALONE', options['env'])
+        self.assertEqual([options[k] for k in ('stdin','stdout','stderr')], [subprocess.DEVNULL] * 3)
+        start.return_value.wait.assert_not_called()
+
+    def test_library_reuses_only_this_store_and_leaves_active_editor_alone(self):
+        bridge = Mock()
+        key = launcher.library_key()
+        with patch.dict(os.environ, DESKTOP_SELECT_TASK_DIR=str(self.store.parent / 'other')):
+            self.assertNotEqual(key, launcher.library_key())
+        with patch('coordination._lease', return_value=nullcontext()), \
+                patch.object(launcher, '_library_hwnd', return_value=100) as find, \
+                patch.object(launcher, '_present_library', return_value=True), \
+                patch.object(launcher.subprocess, 'Popen') as start:
+            self.assertTrue(launcher.open_library(bridge)['reused'])
+            bridge.user32.IsWindowVisible.return_value = False
+            self.assertEqual(launcher.open_library(bridge)['diagnostic'], 'library_busy')
+            find.assert_called_with(bridge, key)
+            start.assert_not_called()
+
+    def test_library_reports_obscured_when_windows_leaves_it_covered(self):
+        with patch('coordination._lease', return_value=nullcontext()), \
+                patch.object(launcher, '_library_hwnd', return_value=100), \
+                patch.object(launcher, '_present_library', return_value=False):
+            self.assertEqual(launcher.open_library(Mock()), dict(status='blocked',
+                             diagnostic='library_window_obscured', window_open=True, input_dispatched=False))
+
+    def test_library_raises_only_its_window_and_preserves_topmost_state(self):
+        bridge = Mock()
+        user = bridge.user32
+        user.IsIconic.return_value = False
+        bridge._sig.side_effect = lambda dll, name, *args: getattr(dll, name)
+        for initial_style, layers in ((0, [-1, -2]), (8, [-1])):
+            with self.subTest(initial_style=initial_style), \
+                    patch.object(launcher, '_library_exposed', side_effect=(False, True)):
+                user.reset_mock()
+                user.GetWindowLongW.return_value = initial_style
+                self.assertTrue(launcher._present_library(bridge, 100))
+                user.SetForegroundWindow.assert_called_once_with(100)
+                self.assertEqual([c.args for c in user.SetWindowPos.call_args_list],
+                                 [(100, layer, 0, 0, 0, 0, 0x213) for layer in layers])
+        user.reset_mock()
+        with patch.object(launcher, '_library_exposed', return_value=True):
+            self.assertTrue(launcher._present_library(bridge, 100))
+            user.SetWindowPos.assert_not_called()
+
+    def test_library_visibility_uses_real_screen_hits_including_negative_origins(self):
+        bridge = Mock()
+        bridge.user32.IsIconic.return_value = False
+        def bounds(hwnd, ptr):
+            rect = ptr._obj
+            rect.left, rect.top, rect.right, rect.bottom = -900, -30, 0, 570
+            return 1
+        bridge._sig.return_value = bounds
+        bridge.root_window.side_effect = lambda hwnd: hwnd
+        bridge.window_from_point.side_effect = lambda x, y: 100 if x < -150 else 101
+        self.assertTrue(launcher._library_exposed(bridge, 100))
+        self.assertEqual(bridge.window_from_point.call_count, 9)
+        bridge.window_from_point.side_effect = lambda x, y: 101
+        self.assertFalse(launcher._library_exposed(bridge, 100))
+
+    def test_library_does_not_report_a_window_on_child_start_failure(self):
+        with patch('coordination._lease', return_value=nullcontext()), \
+                patch.object(launcher, '_library_hwnd', return_value=None), \
+                patch.object(launcher.subprocess, 'CREATE_NO_WINDOW', 8, create=True), \
+                patch.object(launcher.subprocess, 'Popen') as start:
+            start.return_value.poll.return_value = 1
+            self.assertEqual(launcher.open_library(Mock())['diagnostic'], 'library_launch_failed')
 
     def session(self, *, events=b'', created=None, complete=False):
         folder = launcher._folder(self.token)

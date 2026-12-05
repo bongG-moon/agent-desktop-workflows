@@ -26,10 +26,10 @@ class Frame:
     end: float
 
 
-def sample(binding):
+def sample(binding, *, on_foreign=None):
     """Retain cropped, unprotected row pixels in RAM, never window screenshots."""
     start = time.monotonic()
-    window, rows = visual._row_layout(binding)
+    window, rows = visual._row_layout(binding, on_foreign=on_foreign)
     # Bound live samples on large grids; ordinary semantic recording continues.
     if not rows or len(rows) > 64 or sum(r[2] * r[3] for r, _ in rows) > 4_000_000:
         return None
@@ -189,6 +189,7 @@ class Tracker(threading.Thread):
         self.pinned = deque(maxlen=3)
         self.pending = {}
         self.last_transition = 0.
+        self.on_foreign = None
 
     def pin_down(self, event):
         """Hook thread: retain a frame reference only. No image work, COM or locks."""
@@ -278,7 +279,7 @@ class Tracker(threading.Thread):
         try:
             while not self.stop_event.is_set():
                 try:
-                    frame = sample(self.binding)
+                    frame = sample(self.binding, on_foreign=self.on_foreign)
                     if frame and not self.stop_event.is_set():
                         self.observe(frame)
                 except (bridge.BridgeError, OSError, ValueError):

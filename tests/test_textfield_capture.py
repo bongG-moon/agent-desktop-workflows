@@ -296,6 +296,8 @@ class TextfieldWorkerTests(unittest.TestCase):
         self.assertEqual(classify(9, shift=True), dict(kind='press-key', keys='Shift+Tab'))
         self.assertEqual(classify(0x1b), dict(kind='press-key', keys='Esc'))
         self.assertEqual(classify(ord('F'), ctrl=True), dict(kind='press-key', keys='Ctrl+F'))
+        self.assertEqual(classify(ord('A'), ctrl=True), dict(kind='press-key', keys='Ctrl+A'))
+        self.assertEqual(classify(0x2e), dict(kind='press-key', keys='Delete'))
         self.assertEqual(classify(13), dict(kind='enter'))
         self.assertEqual(classify(13, ctrl=True), dict(kind='press-key', keys='Ctrl+Enter'))
         for code, mods in [(ord('A'), {}), (ord('V'), dict(ctrl=True)), (ord('X'), dict(ctrl=True))]:
@@ -338,6 +340,122 @@ class TextfieldWorkerTests(unittest.TestCase):
         self.assertEqual(recorded['target'], textfield()['target'])
         self.assertEqual(capture.default_text(recorded), 'Tab 키 누르기')
         self.assertEqual(self.notes.times[recorded['id']], event['at'])
+
+    def test_select_all_then_delete_records_both_commands_in_the_same_editor(self):
+        event = self._native_key_field()
+        self.properties.update({30020: 0, 30008: True})
+        self.uia.focused.return_value = self.element
+        self.worker.capture_action(dict(action='click'), self.observed)
+        for key in ('Ctrl+A', 'Delete'):
+            self.worker.handle(dict(event, keys=key, submit_focus=5, at=time.monotonic()))
+        steps = self.notes.snapshot()
+        self.assertEqual([s['keys'] for s in steps], ['Ctrl+A', 'Delete'])
+        self.assertEqual([s['target'] for s in steps], [textfield()['target']] * 2)
+
+    def test_plain_delete_after_field_click_keeps_observed_edit_at_original_caret(self):
+        event = self._native_key_field()
+        self.worker.capture_action(dict(action='click'), self.observed)
+        self.worker.handle(dict(event, keys='Delete', at=time.monotonic()))
+        self.uia.value.return_value = 'od'  # Removed 'l' from the middle of 'old'.
+        self.worker.finalize_watch(True)
+        (field,) = self.notes.snapshot()
+        self.assertEqual((field['action'], field['value']), ('set-value', 'od'))
+
+    def test_plain_delete_after_field_click_without_readback_never_invents_caret(self):
+        event = self._native_key_field()
+        self.worker.capture_action(dict(action='click'), self.observed)
+        self.worker.handle(dict(event, keys='Delete', at=time.monotonic()))
+        self.uia.value.return_value = None
+        self.worker.finalize_watch(True)
+        (field,) = self.notes.snapshot()
+        self.assertEqual(field['action'], 'teach-target')
+        self.assertNotIn('keys', field)
+
+    def test_editor_exposing_buffer_as_name_never_reads_or_saves_that_property(self):
+        event = self._native_key_field()
+        self.properties.update({30003: 50033, 30005: 'private buffer', 30011: ''})
+        self.uia.focused.return_value = self.element
+        with patch.object(capture.bridge, 'window_class', return_value='NativeText'), \
+                patch('control_lookup.focused_editor', return_value=self.element):
+            for key in ('Ctrl+A', 'Delete', 'F5'):
+                self.worker.handle(dict(event, keys=key, native_edit_focus=True))
+        steps = self.notes.snapshot()
+        self.assertEqual([s['keys'] for s in steps], ['Ctrl+A', 'Delete', 'F5'])
+        for step in steps:
+            self.assertEqual(step['target']['locator'], {'role': 'group', 'focused_class': 'NativeText'})
+        self.uia.locator.assert_not_called()
+        self.assertNotIn(30005, [args[0][0] for args in self.element.property.call_args_list])
+        self.assertNotIn('private buffer', str(steps))
+
+    def test_editor_activation_is_superseded_only_by_select_all_in_the_same_editor(self):
+        event = self._native_key_field()
+        self.properties.update({30003: 50033, 30011: ''})
+        self.uia.focused.return_value = self.element
+        with patch.object(capture.bridge, 'window_class', return_value='NativeText'), \
+                patch('control_lookup.focused_editor', return_value=self.element):
+            for key, hit, hwnd, actions, expected in [
+                    ('Ctrl+A', self.element, 77, ['Scroll', 'SetFocus'], ['press-key']),
+                    ('Ctrl+A', self.element, 78, ['SetFocus'], ['manual', 'press-key']),
+                    ('Ctrl+A', self.root, 77, ['SetFocus'], ['manual', 'press-key']),
+                    ('Ctrl+A', self.element, 77, ['Click', 'SetFocus'], ['manual', 'press-key']),
+                    ('Delete', self.element, 77, ['SetFocus'], ['manual', 'press-key'])]:
+                with self.subTest(key=key, same_editor=hit is self.element):
+                    self.worker.model = self.notes = capture.CaptureNotes()
+                    activation = capture.manual('unsupported_recorded_action')
+                    self.notes.add(activation)
+                    self.worker.recent_click = dict(step_id=activation['id'], editor_activation=hwnd,
+                        observation=dict(element=hit, window=5, node=dict(secure=False, available_actions=actions)))
+                    self.worker.handle(dict(event, keys=key, native_edit_focus=True))
+                    self.assertEqual([s['action'] for s in self.notes.snapshot()], expected)
+
+    def test_named_non_editor_group_keeps_existing_shortcut_target(self):
+        event = self._native_key_field()
+        self.properties.update({30003: 50033, 30011: ''})
+        self.uia.focused.return_value = self.element
+        locator = dict(role='group', name='Results')
+        self.uia.locator.return_value = locator
+        with patch('control_lookup.focused_editor') as native:
+            self.worker.handle(dict(event, keys='F5', native_edit_focus=False))
+        step, = self.notes.snapshot()
+        self.assertEqual((step['keys'], step['target']['locator']), ('F5', locator))
+        native.assert_not_called()
+
+    def test_delete_fails_closed_for_non_editor_and_protected_focus(self):
+        event = self._native_key_field()
+        self.properties.update({30003: 50007})
+        self.uia.focused.return_value = self.element
+        self.uia.locator.return_value = {'role': 'listitem', 'name': 'file'}
+        self.worker.handle(dict(event, keys='Delete'))
+        self.properties[30003] = 50033
+        self.uia.secure.return_value = True
+        self.worker.handle(dict(event, keys='Delete'))
+        self.assertEqual([s['action'] for s in self.notes.snapshot()], ['manual', 'manual'])
+
+    def test_typing_after_select_all_and_delete_stores_only_the_replacement_value(self):
+        event = self._native_key_field()
+        self.worker.capture_action(dict(action='click'), self.observed)
+        for key in ('Ctrl+A', 'Delete'):
+            self.worker.handle(dict(event, keys=key, at=time.monotonic()))
+        self.uia.focused.return_value = self.element
+        self.uia.node.return_value = self.observed['node']
+        self.worker.bridge.root_window.return_value = 5
+        self.worker.handle(dict(kind='typing', at=time.monotonic()))
+        self.worker._commit_value('replacement')
+        (field,) = self.notes.snapshot()
+        self.assertEqual((field['action'], field['value']), ('set-value', 'replacement'))
+
+    def test_delete_during_typing_stays_in_final_value_then_distinct_keys_follow(self):
+        event = self._native_key_field()
+        self.worker.capture_action(dict(action='click'), self.observed)
+        self.worker.handle(dict(kind='typing', at=time.monotonic() - .3))
+        self.worker.handle(dict(event, keys='Delete', at=time.monotonic() - .2))
+        self.worker._commit_value('edited')
+        self.worker.watched_samples.append((time.monotonic(), 'edited'))
+        for key in ('Ctrl+A', 'Delete'):
+            self.worker.handle(dict(event, keys=key, at=time.monotonic()))
+        field, select, delete = self.notes.snapshot()
+        self.assertEqual((field['action'], field['value']), ('set-value', 'edited'))
+        self.assertEqual((select['keys'], delete['keys']), ('Ctrl+A', 'Delete'))
 
     def test_focused_unchanged_combo_then_down_does_not_require_an_invented_value(self):
         event = self._native_key_field()
@@ -633,13 +751,10 @@ class ClosedDialogFieldTests(unittest.TestCase):
             self.worker.capture_action(dict(action='click'), self.observed)
         self.assertEqual(self.observed['_recorded_native_focus'], hwnd)
 
-        def read_focus(thread, info):
-            info._obj.focus = 0xffffffff00000000 | hwnd
-            return True
-
         events = queue.Queue()
         hook = capture._RowHookPump(self.binding, capture.bridge, events, queue.Queue())
-        with (patch.object(capture.bridge, '_sig', return_value=read_focus),
+        info = capture.control_lookup.GuiThreadInfo(focus=0xffffffff00000000 | hwnd)
+        with (patch.object(capture.control_lookup, 'read_thread_info', return_value=info),
               patch.object(capture.bridge, 'root_window', return_value=self.observed['window']) as root):
             hook._emit({'kind': 'enter'})
         root.assert_called_once_with(hwnd)

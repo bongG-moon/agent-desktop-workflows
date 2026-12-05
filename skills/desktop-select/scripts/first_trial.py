@@ -267,6 +267,8 @@ def run(app, args):
                 for field in ('hwnd', 'trial_id'):
                     if getattr(args, field) is not None:
                         retry += ['--' + field.replace('_', '-'), str(getattr(args, field))]
+                if getattr(args, 'expected_plan', None):
+                    retry += ['--expected-plan', args.expected_plan]
                 for flag in ('allow_physical', 'background_only', 'auto_repair_frame', 'local_result_review'):
                     if getattr(args, flag, False):
                         retry.append('--' + flag.replace('_', '-'))
@@ -277,6 +279,8 @@ def run(app, args):
         name = event['task']['name']
         saved = event.get('live_recovery') or {}
     doc = tasks.load_task(name, directory, allow_review=True)
+    # Sessions and preparation receipts refer to the same recording across library renames.
+    name = doc['name']
     source_key = recovery._fingerprint(doc)
     revision = (directory / (doc['name'] + '.json')).stat().st_mtime_ns
     trial_scope = [doc['name'], revision, source_key, {k.casefold():v for k,v in overrides.items()}]
@@ -336,6 +340,8 @@ def run(app, args):
     envelope = plan.get('envelope')
     if not envelope:
         return dict(status='needs_review', input_dispatched=False, execution_plan=app.execution_plan_info(plan))
+    if getattr(args, 'expected_plan', None) and args.expected_plan != recovery._fingerprint(envelope):
+        return dict(status='blocked', diagnostic='reviewed_plan_changed', input_dispatched=False)
     recipe = envelope['recipe']
     import python_workflow
     values, missing = python_workflow.values_for(recipe, overrides)

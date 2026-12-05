@@ -42,6 +42,79 @@ def choose_mode(get, mode):
 
 
 class DraftSaveUITests(unittest.TestCase):
+    def test_new_recording_name_can_change_between_start_and_final_save(self):
+        from review_drafts import ReviewStorage
+        import learned_tasks as tasks
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            store = ReviewStorage('녹화 기본 이름', 'Demo.exe', 'Example window', folder)
+            take = Mock(started=False, ended=False)
+            take.notes.snapshot.return_value = []
+            take.start.side_effect = lambda: setattr(take, 'started', True)
+            take.finish.return_value = dict(steps=[capture.capture_step(combo())])
+
+            def record(_root, get):
+                entry = get('recording_name')
+                self.assertEqual(entry.get(), '녹화 기본 이름')
+                entry.delete(0, 'end')
+                entry.insert(0, '점검/예약')
+                get('시작').invoke()
+                take.start.assert_not_called()
+                entry.delete(0, 'end')
+                entry.insert(0, '점검 녹화')
+                get('시작').invoke()
+                take.start.assert_called_once()
+                self.assertEqual(store.name, '점검 녹화')
+                self.assertEqual(tasks.list_tasks(folder), [])
+                entry.delete(0, 'end')
+                entry.insert(0, '녹화 중 붙인 이름')
+                get('마치고 검토').invoke()
+                self.assertEqual(entry.get(), '녹화 중 붙인 이름')
+                entry.delete(0, 'end')
+                entry.insert(0, '오전 점검')
+                get('저장').invoke()
+
+            receipt = self.review(None, record, store.save_recording, store.save_draft,
+                                  owner=Mock(hwnd=None), take=take,
+                                  recording_name=store.name, select_name=store.select_name)
+            self.assertEqual(receipt['task']['name'], '오전 점검')
+            self.assertEqual(tasks.list_tasks(folder), ['오전 점검'])
+
+    def test_review_copy_accepts_new_name_after_collision_and_keeps_edited_step(self):
+        import review_drafts
+        import learned_tasks as tasks
+        rows = [row('field', 'Mode를 N으로 설정해줘')]
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source_store = review_drafts.ReviewStorage('원본', 'Demo.exe', 'Example window', folder)
+            source_store.save_draft(rows, 'instruction_target_unavailable', 1)
+            original = (folder / '원본.json').read_bytes()
+            revision = review_drafts.ReviewStorage('원본 - 수정본', 'Demo.exe', 'Example window', folder,
+                                                   source=tasks.read_document('원본', folder))
+
+            def edit(root, get):
+                getter = get('recording_name')
+                self.assertEqual(getter.get(), '원본 - 수정본')
+                getter.delete(0, 'end')
+                getter.insert(0, '원본')
+                get('instruction').delete(0, 'end')
+                get('instruction').insert(0, 'Mode를 W로 설정해줘')
+                get('저장').invoke()
+                self.assertEqual(getter.get(), '원본')
+                self.assertEqual(get('instruction').get(), 'Mode를 W로 설정해줘')
+                self.assertEqual(tasks.list_tasks(folder), ['원본'])
+                getter.delete(0, 'end')
+                getter.insert(0, '주간 점검용')
+                get('저장').invoke()
+
+            receipt = self.review(revision.initial_rows(), edit, revision.save_recording, revision.save_draft,
+                                  recording_name=revision.name, select_name=revision.select_name,
+                                  name_label='수정본 이름')
+            self.assertEqual(receipt['task']['name'], '주간 점검용')
+            self.assertEqual(tasks.load_task('주간 점검용', folder)['steps'][0]['instruction']['value'], 'W')
+            self.assertEqual((folder / '원본.json').read_bytes(), original)
+            self.assertFalse((folder / '원본 - 수정본.json').exists())
+
     def test_short_display_keeps_table_and_editor_reachable_with_save_visible(self):
         import tkinter as tk
         rows = [row('first', 'Mode를 N으로 설정해줘'), row('second', 'Mode를 W로 설정해줘')]
@@ -281,7 +354,8 @@ class DraftSaveUITests(unittest.TestCase):
         take.start.assert_called_once_with()
         take.finish.assert_called_once_with(report_empty=False)
 
-    def review(self, rows, interact, persist, draft, *, initial_step=None, locate_window=None, visible=False):
+    def review(self, rows, interact, persist, draft, *, initial_step=None, locate_window=None, visible=False,
+               owner=None, take=None, **capture_options):
         try:
             import tkinter as tk
             from tkinter import ttk
@@ -322,12 +396,14 @@ class DraftSaveUITests(unittest.TestCase):
         deadline = root.after(5000, timeout)
         try:
             with patch.object(tk, 'Tk', return_value=root), patch.object(capture, 'CaptureSession') as session:
-                receipt = capture.capture(None, title='Example window', initial_draft=rows,
+                session.return_value = take
+                receipt = capture.capture(owner, title='Example window', initial_draft=rows,
                                           save_recording=persist, save_draft=draft, initial_step=initial_step,
-                                          locate_window=locate_window)
+                                          locate_window=locate_window, **capture_options)
         finally:
             root.after_cancel(deadline)
-        session.assert_not_called()
+        if owner is None:
+            session.assert_not_called()
         if errors:
             raise errors[0]
         return receipt

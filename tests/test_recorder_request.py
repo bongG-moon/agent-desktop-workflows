@@ -186,6 +186,19 @@ class RecorderRequestTests(unittest.TestCase):
                                 task['steps'][2]['window_context'], after_step=2)))
         self.assertEqual(app.tasks.load_task(task['name'], self.folder), task)
 
+    def test_copy_suggestion_uses_visible_name_and_skips_names_reserved_by_history(self):
+        from review_drafts import rename_recording
+        original = recording()
+        app.tasks.save_task(original, self.folder)
+        rename_recording(original['name'], '점검', self.folder)
+        prior_copy = dict(original, name='점검 - 수정본')
+        app.tasks.save_task(prior_copy, self.folder)
+        rename_recording(prior_copy['name'], '저녁 점검', self.folder)
+        self.write(dict(command='review', task='점검', edit=True))
+        with (patch.object(app, 'task_directory', return_value=self.folder), patch.object(app, 'edit_recording') as ui):
+            app.run(self.cli)
+        self.assertEqual(ui.call_args.args[1].name, '점검 - 수정본 2')
+
     def test_split_native_arguments_report_actionable_json(self):
         child = subprocess.run([sys.executable, '-X', 'utf8', '-B', app.__file__, 'record', '--task', '새',
                                 '녹화', '--exe', 'Demo.exe', '--window', '업무', '창'],

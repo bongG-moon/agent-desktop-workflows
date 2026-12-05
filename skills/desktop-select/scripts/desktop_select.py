@@ -558,6 +558,11 @@ def save_coordinate_instruction(source, args):
                 execution_plan=execution_plan_info(saved_execution_plan(plan)), input_dispatched=False)
 
 
+def _scoped_button(step):
+    return ('hosted_window' in step
+            or step['action'] == 'visual-click' and step.get('visual', {}).get('surface') == 'uia-control-point')
+
+
 def fast_replay(plan, args, overrides):
     """Use a saved literal plan only when the entire original task is compatible."""
     legacy_values = any(s['action'] in ('select', 'fill') and 'instruction' not in s and 'instruction_draft' not in s
@@ -570,7 +575,7 @@ def fast_replay(plan, args, overrides):
             return dict(status='blocked',diagnostic=saved.get('diagnostic'),steps=[],input_dispatched=False)
         selected = tasks._step_number(plan, args.only) if args.only is not None else None
         rows = tasks.resolve_saved_intents(plan)['steps']
-        if any(s['action'] in (*tasks.OBSERVE_ACTIONS, 'close-popup', 'double-click-result', 'submit', 'press-key')
+        if any(_scoped_button(s) or s['action'] in (*tasks.OBSERVE_ACTIONS, 'close-popup', 'double-click-result', 'submit', 'press-key')
                for n, s in enumerate(rows, 1) if selected is None or selected == n):
             return dict(status='needs_review', diagnostic=saved.get('diagnostic', 'execution_plan_required'),
                         stopped_at=saved.get('step'), steps=[], input_dispatched=False)
@@ -578,7 +583,7 @@ def fast_replay(plan, args, overrides):
     source_steps = saved['envelope']['source_steps']
     has_host_binding = any(step['action'] in ('conditional-open', 'row-open') for step in recipe['steps'])
     requires_plan = any(step['action'] in (*tasks.OBSERVE_ACTIONS, 'double-click-result', 'submit', 'press-key')
-                        or step.get('verify_closed') for step in recipe['steps'])
+                        or _scoped_button(step) or step.get('verify_closed') for step in recipe['steps'])
     if requires_plan and overrides:
         # Keep field aliases when a later step requires the literal plan executor.
         declared = {s['parameter'].casefold() for s in recipe['steps'] if 'parameter' in s}
@@ -636,13 +641,17 @@ def fast_replay(plan, args, overrides):
     if args.only is not None:
         number = tasks._step_number(plan, args.only)
         matches = [i for i, n in enumerate(source_steps) if n == number]
+        if _scoped_button(plan['steps'][number - 1]):
+            matches = [i for i in matches if _scoped_button(recipe['steps'][i])]
+            if len(matches) != 1:
+                return dict(status='blocked', diagnostic='scoped_button_step_missing', steps=[], input_dispatched=False)
         if len(matches) != 1:
             return None
         chosen = recipe['steps'][matches[0]]
         if chosen['action'] == 'double-click-result' and chosen.get('result_row') != 'coordinate':
             return dict(status='blocked', diagnostic='verified_result_row_required', input_dispatched=False, steps=[])
         if (chosen['action'] not in ('conditional-open','row-open','double-click-result','submit','press-key', *tasks.OBSERVE_ACTIONS)
-                and not chosen.get('verify_closed') and not tasks.is_double_click_step(chosen)):
+                and not _scoped_button(chosen) and not chosen.get('verify_closed') and not tasks.is_double_click_step(chosen)):
             return None
         only = str(matches[0] + 1)
         active = dict(recipe, steps=[recipe['steps'][matches[0]]])
@@ -801,17 +810,18 @@ def _replay_recorded(plan, args, overrides, background):
         return tasks.replay(plan,args.exe,args.window,overrides,invoke,only=args.only)
 
 
-def edit_recording(owner, storage, *, report_ready=False, section=None, tk_owner=None):
+def edit_recording(owner, storage, *, report_ready=False, section=None, tk_owner=None, copy_destination=None):
     try:
         import tkinter
     except ImportError as error:
         raise SelectionError('recorder_tk_unavailable') from error
     from teach_capture import capture
     focus = (storage.previous or storage.source or {}).get('step_number')
+    name, select_name = copy_destination or (storage.name, storage.select_name)
 
     def ready():
         # Escaped JSON also round-trips through Windows PowerShell's legacy output code page.
-        print(json.dumps(dict(status='recorder_ready', task=storage.name, window=storage.title,
+        print(json.dumps(dict(status='recorder_ready', task=name, window=storage.title,
                               input_dispatched=False)), flush=True)
 
     def locate_window(scope):
@@ -824,9 +834,18 @@ def edit_recording(owner, storage, *, report_ready=False, section=None, tk_owner
         result = capture(owner, title=storage.title, initial_draft=storage.initial_rows(), initial_step=focus,
                          save_recording=storage.save_recording, save_draft=storage.save_draft,
                          on_ready=ready if report_ready else None, locate_window=locate_window, section=section,
-                         tk_owner=tk_owner)
+                         tk_owner=tk_owner, recording_name=name, select_name=select_name,
+                         name_label='수정본 이름' if storage.source is not None or copy_destination else '녹화 이름')
     except tkinter.TclError as error:
         raise SelectionError('recording_ui_failed') from error
+    if result.get('status') == 'recorded' and storage.previous is not None:
+        saved_name = result['task']['name']
+        try:
+            visible_name = tasks.display_name(saved_name, storage.directory)
+        except tasks.TaskError:
+            visible_name = storage.name  # The completed save still owns its receipt.
+        if visible_name != saved_name:
+            result['task']['display_name'] = visible_name
     if storage.saved_plan is not None:
         try:
             result['execution_plan'] = execution_plan_info(saved_execution_plan(storage.saved_plan))
@@ -839,7 +858,7 @@ def edit_recording(owner, storage, *, report_ready=False, section=None, tk_owner
         # Saving ends the demonstration. Only a requested trial needs to inspect
         # anything the captured evidence could not resolve.
         result.update(host_action='test_saved_recording', first_trial_args=[
-            'try-recording', '--task', storage.name, '--summary'])
+            'try-recording', '--task', result['task']['name'], '--summary'])
         result.pop('recover_args', None)
         result.pop('resume_args', None)
     return result
@@ -1015,6 +1034,9 @@ def run(args):
         if args.request is None:
             return launch(args.app, task=args.task)
         args = recorder_request(args.request)
+    if args.command == 'library':
+        from recorder_launch import open_library
+        return open_library(bridge)
     if args.command == 'storage':
         return storage_info()
     if args.command == 'review':
@@ -1036,7 +1058,7 @@ def run(args):
         owner = None
         if edit or restart:
             from continue_recording import _new_name
-            name = _new_name(doc['name'], '다시 녹화' if restart else '수정본', directory)
+            name = _new_name(tasks.display_name(doc['name'], directory), '다시 녹화' if restart else '수정본', directory)
             storage = review_drafts.ReviewStorage(name, doc['exe'], doc['window'], directory,
                                                   source=None if restart else doc, new_only=True)
             if restart:
@@ -1082,6 +1104,8 @@ def run(args):
                     recovery.missing_double_target(report,single)
                     return dict(report, draft=True, tested_step=number, input_requirements=requirements)
             result = review_drafts.receipt(plan, 'observed' if args.command == 'show' else 'needs_review')
+            if args.command == 'show':
+                result['task']['name'] = tasks.display_name(plan['name'], task_directory())
             if args.command == 'replay' and not getattr(args, 'input_plan', False):
                 if args.exe.casefold() != plan['exe'].casefold() or args.window != plan['window']:
                     raise tasks.TaskError('recorded_window_mismatch')
@@ -1094,7 +1118,9 @@ def run(args):
     if args.command == 'tasks':
         return {'status': 'observed', 'tasks': tasks.list_tasks(task_directory()), 'input_dispatched': False}
     if args.command == 'show':
-        return {'status': 'observed', 'task': tasks.summary(plan), 'input_dispatched': False}
+        summary = tasks.summary(plan)
+        summary['name'] = tasks.display_name(plan['name'], task_directory())
+        return {'status': 'observed', 'task': summary, 'input_dispatched': False}
     if args.command == 'replay':
         original = plan
         if getattr(args, 'input_plan', False):
@@ -1296,6 +1322,7 @@ def parser():
     source.add_argument('--session', help='recorder session from this project')
     source.add_argument('--task', help='saved recording name')
     trial.add_argument('--set', action='append', default=[], metavar='FIELD=VALUE')
+    trial.add_argument('--expected-plan', help='stop if the reviewed execution plan has since changed')
     policy = trial.add_mutually_exclusive_group()
     policy.add_argument('--allow-physical', action='store_true')
     policy.add_argument('--background-only', action='store_true')
@@ -1331,7 +1358,8 @@ def parser():
     for command in trial_commands:
         command.add_argument('--summary', action='store_true', help='return the trial result or a compact preparation diagnostic')
     commands.add_parser('storage', help='show the project recording and execution-plan directories without creating them')
-    commands.add_parser('tasks', help='list local named demonstrations')
+    commands.add_parser('library', help='open the recording library window to browse, edit or play recordings')
+    commands.add_parser('tasks', help='list local named demonstrations as text')
     commands.add_parser('show', help='inspect saved steps and notes').add_argument('--task', required=True)
     review = commands.add_parser('review', help='reopen a recording for review')
     review.add_argument('--task', required=True)
@@ -1448,7 +1476,7 @@ def result_code(result, *, summary=False):
         return 0
     if result['status'] in ('verified', 'resolved', 'observed', 'recorded', 'bound', 'completed', 'planned',
                            'recorder_ready', 'recorder_selection_required', 'recorder_starting',
-                           'recorder_processing', 'recording'):
+                           'recorder_processing', 'recording', 'library_open', 'library_starting'):
         return 0
     return 2 if result['status'] in ('blocked', 'cancelled', 'needs_input', 'needs_review', 'needs_consent',
                                      'needs_grounding', 'needs_scene') else 3
@@ -1541,7 +1569,7 @@ def main():
         return 2
     # Recording lasts as long as the user demonstrates. Replay has one timeout
     # per direct step, with the original window lifetime pinned throughout.
-    return worker(args) if is_worker or args.command in ('recorder', 'record', 'review', 'continue-recording', 'record-rows', 'replay', 'try-recording', 'resume-trial', 'inspect-menu-trial', 'resume-menu-trial', 'tasks', 'show', 'plan', 'instruct', 'storage') else supervise(args, argv)
+    return worker(args) if is_worker or args.command in ('recorder', 'record', 'review', 'continue-recording', 'record-rows', 'replay', 'try-recording', 'resume-trial', 'inspect-menu-trial', 'resume-menu-trial', 'library', 'tasks', 'show', 'plan', 'instruct', 'storage') else supervise(args, argv)
 
 
 if __name__ == '__main__':

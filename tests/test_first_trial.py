@@ -44,6 +44,13 @@ class FirstTrial(unittest.TestCase):
             app.worker(app.parser().parse_args(argv))
         return json.loads(output.getvalue())
 
+    def test_changed_plan_after_library_prompt_stops_before_any_input(self):
+        tasks.save_task(self.task, self.directory)
+        report = self.trial('--task', self.task['name'], '--set', 'Region=North', '--expected-plan', '0' * 64)
+        self.assertEqual(report['diagnostic'], 'reviewed_plan_changed')
+        self.assertIs(report['input_dispatched'], False)
+        self.worker.assert_not_called()
+
     def test_host_summary_returns_one_verbatim_read_value_and_preserves_cached_receipt(self):
         value = 'ABC12345' * 512
         task = dict(self.task, steps=[dict(action='read-value', label='Memo',

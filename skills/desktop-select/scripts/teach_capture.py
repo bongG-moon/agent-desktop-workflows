@@ -12,6 +12,7 @@ import uuid
 
 import win_bridge as bridge
 import key_chords
+import control_lookup
 from live_action import combo_readback
 import live_action
 import learned_tasks
@@ -53,6 +54,16 @@ def _capture_locator_valid(locator):
         return False
 
 
+def _key_locator_valid(locator):
+    if isinstance(locator, dict) and 'focused_class' in locator:
+        try:
+            control_lookup.validate_focused_editor(locator)
+            return True
+        except bridge.BridgeError:
+            return False
+    return _capture_locator_valid(locator)
+
+
 def capture_step(step):
     """Copy only data used by a Desktop Select command. All other inputs are review stops."""
     if step['action'] == 'visual-click':
@@ -89,8 +100,8 @@ def capture_step(step):
     supported = (pointed or (action == 'set-value' and role == 'combobox' and bool(step.get('value')))
                  or (action == 'set-value' and role == 'textfield' and isinstance(step.get('value'), str))
                  or (action == 'submit' and role == 'textfield')
-                 or (action == 'press-key' and role in key_chords.TARGET_ROLES
-                     and _capture_locator_valid(locator) and key_chords.virtual_keys(step.get('keys')))
+                 or (action == 'press-key' and key_chords.allowed_target(step.get('keys'), locator)
+                     and _key_locator_valid(locator) and key_chords.virtual_keys(step.get('keys')))
                  or (action == 'click' and role in {'menuitem', 'button', 'splitbutton', 'hyperlink'})
                  or (action == 'select' and role in {'tab', 'treeitem', 'listitem'})
                  or (action == 'expand' and role in {'treeitem', 'menuitem', 'splitbutton'}))
@@ -126,6 +137,11 @@ def capture_step(step):
               or locator.get('automation_id') or locator.get('name') or role),
               'target': {'kind': 'element', 'locator': copy.deepcopy(locator)},
               'recognition': copy.deepcopy(step['recognition'])}
+    if 'hosted_window' in step:
+        from hosted_control import valid
+        if action != 'click' or role != 'button' or not valid(step['hosted_window']):
+            return manual('hosted_window_changed', step['id'])
+        result['hosted_window'] = copy.deepcopy(step['hosted_window'])
     if 'window' in target:
         result['target']['window'] = copy.deepcopy(target['window'])
         if role == 'menuitem' and learned_tasks._text(locator.get('name'), 200):
@@ -168,6 +184,17 @@ class CaptureNotes:
         with self.lock:
             if self.closed or self.limit:
                 return
+            after = step.get('_replace_keys_since')
+            if after is not None and step['id'] not in self.steps:
+                # Assigning the observed final field value already includes the
+                # preceding selection/deletion in that same field.
+                while self.steps:
+                    previous = self.steps[next(reversed(self.steps))]
+                    if (previous.get('action') != 'press-key' or previous.get('keys') not in key_chords.EDIT_KEYS
+                            or previous['target'] != step['target'] or self.times[previous['id']] < after):
+                        break
+                    self.steps.pop(previous['id'])
+                    self.times.pop(previous['id'], None)
             if step['id'] not in self.steps and len(self.steps) >= self.max_steps - 1:
                 self.limit = self.partial = True
                 step = manual('recording_step_limit')
@@ -668,13 +695,6 @@ def _semantic_list_selection(node):
             and 'Select' in actions and 'Click' not in actions)
 
 
-class _GuiThreadInfo(recorder.ctypes.Structure):
-    _fields_ = [('size', recorder.wintypes.DWORD), ('flags', recorder.wintypes.DWORD),
-                ('active', recorder.wintypes.HWND), ('focus', recorder.wintypes.HWND),
-                ('capture', recorder.wintypes.HWND), ('menu', recorder.wintypes.HWND),
-                ('move', recorder.wintypes.HWND), ('caret', recorder.wintypes.HWND), ('rect', recorder.wintypes.RECT)]
-
-
 class _RowHookPump(recorder.HookPump):
     visual_tracker = None
 
@@ -691,12 +711,11 @@ class _RowHookPump(recorder.HookPump):
     def _emit(self, event):
         if event.get('kind') in ('enter', 'press-key'):
             # A Tab, Escape or submit can move focus before the UIA worker runs.
-            C, W = recorder.ctypes, recorder.wintypes
-            info = _GuiThreadInfo(size=C.sizeof(_GuiThreadInfo))
-            read = bridge._sig(bridge.user32, 'GetGUIThreadInfo', W.BOOL, W.DWORD, C.POINTER(_GuiThreadInfo))
-            if read(0, C.byref(info)):
+            info = control_lookup.read_thread_info()
+            if info is not None:
                 event['submit_focus'] = bridge.normalize_hwnd(info.focus)
                 event['submit_window'] = bridge.root_window(event['submit_focus'])
+                event['native_edit_focus'] = bool(info.focus and info.caret == info.focus)
         if self.visual_tracker is not None and (event.get('kind') in
                 ('scroll', 'candidate_scroll', 'typing', 'enter', 'press-key', 'tab', 'escape', 'shortcut', 'pause', 'outside')
                 or (event.get('kind') == 'down' and event.get('action') != 'click')):
@@ -918,6 +937,16 @@ class _Worker(recorder.CaptureWorker):
             if (event.get('scope_proven') is False and event.get('window')
                     and bridge.window_class(event['window']) == '#32768'):
                 return None
+        if (event.get('visual_embedded') and event.get('kind') == 'down' and event.get('action') == 'click'
+                and event.get('window') == self.binding.hwnd):
+            from hosted_control import observe
+            try:
+                hosted = observe(self.binding, self.uia, event)
+            except (bridge.BridgeError, OSError):
+                pass
+            else:
+                event['scope_proven'] = True
+                return hosted
         # Pin pixels completed BEFORE the hook reported mouse-down. The live
         # UIA lookup may finish after the application's click handler.
         tracker = self.row_tracker
@@ -1035,6 +1064,12 @@ class _Worker(recorder.CaptureWorker):
         return observation
 
     def handle(self, event):
+        if event['kind'] != 'press-key':
+            self._edit_focus = None
+        if event['kind'] != 'typing' and event.get('keys') not in key_chords.EDIT_KEYS:
+            self._edit_started = None
+        if self.recent_click and event['kind'] not in ('press-key', 'up'):
+            self.recent_click.pop('editor_activation', None)
         if event['kind'] in ('down', 'outside', 'scroll', 'candidate_scroll', 'tab', 'escape', 'shortcut', 'press-key', 'pause'):
             self._pending_field_activation = None
         if event['kind'] == 'typing' and self.watched:
@@ -1099,6 +1134,9 @@ class _Worker(recorder.CaptureWorker):
                 self.captures.pop(event['token'], None)
                 return
             result = super().handle(event)
+            if event['kind'] == 'typing' and self.watched:
+                self.watched['_typing_seen'] = True
+                self.watched['_replace_keys_since'] = getattr(self, '_edit_started', None)
             if event['kind'] == 'up' and down and self.recent_click and self.recent_click['token'] == down['token']:
                 self._remember_double_target(down)
             return result
@@ -1139,7 +1177,7 @@ class _Worker(recorder.CaptureWorker):
         focus, window = event.get('submit_focus'), event.get('submit_window')
         if not focus or window != self.binding.hwnd:
             return None
-        watched = self.watched
+        watched = self.watched or getattr(self, '_edit_focus', None)
         proved = (watched and watched.get('_recorded_field_target') and watched['window'] == window
                   and watched.get('_key_field_seen_at', float('inf')) <= event['at'])
         if (proved and focus != window and watched.get('_recorded_native_focus') == focus
@@ -1168,6 +1206,19 @@ class _Worker(recorder.CaptureWorker):
         same_field = bool(watched and watched['window'] == window and self.uia.same(element, watched['element']))
         if proved and same_field:
             return copy.deepcopy(watched['_recorded_field_target']), True
+        if (role == 'document' or role in ('group', 'custom')
+                and (event.get('native_edit_focus') or event.get('keys') in key_chords.EDIT_KEYS)):
+            # An editor can expose its entire buffer as its accessibility name.
+            # Store only a stable ID or the proven focused native editor.
+            identifier = element.property(30011)
+            if (isinstance(identifier, str) and identifier.strip() and not identifier.isdecimal()
+                    and (event.get('keys') != 'Delete' or role == 'document')):
+                return dict(kind='element', locator=dict(role=role, automation_id=identifier)), same_field
+            selector = dict(role=role, focused_class=bridge.window_class(focus))
+            editor = control_lookup.focused_editor(self.binding, self.uia, selector, active=True, root=root)
+            if self.uia.same(element, editor):
+                return dict(kind='element', locator=selector), same_field
+            return None
         locator = self.uia.locator(element, root)
         if role == 'textfield' and (watched and watched['node'].get('role') == 'combobox'
                 or any(node.get('role') == 'combobox' for node in locator.get('ancestors', ()))):
@@ -1186,18 +1237,50 @@ class _Worker(recorder.CaptureWorker):
             return dict(kind='element', locator=locator), same_field
         return None, same_field  # Known unprotected focus; keep the chord for review.
 
+    def _editor_activation(self, event, target):
+        # Select All supersedes a single caret-placement click. A standalone
+        # Delete depends on that placement, so its click must remain.
+        if (event['keys'] != 'Ctrl+A' or 'focused_class' not in target['locator']
+                or not self.recent_click or self.recent_click.get('editor_activation') != event['submit_focus']):
+            return None
+        step_id = self.recent_click.get('step_id')
+        observed = self.recent_click.get('observation')
+        step = self.model.steps.get(step_id, {})
+        if (not observed or observed.get('window') != event['submit_window']
+                or observed['node'].get('secure') is not False
+                # A scrollable document can expose Scroll on its whole editing
+                # surface. The hook witnessed a click, not a scroll gesture.
+                or set(observed['node'].get('available_actions', ())) - {'SetFocus', 'Scroll'}
+                or not (step.get('recognition', {}).get('reason') in {
+                    'stable_locator_unavailable', 'unsupported_recorded_action'}
+                    or step.get('action') == 'visual-click' and 'gesture' not in step.get('visual', {}))):
+            return None
+        return step_id if self.uia.same(observed['element'], self.uia.from_handle(event['submit_focus'])) else None
+
     def _capture_key(self, event):
+        watched = self.watched
         try:
             proof = self._key_target(event)
         except (bridge.BridgeError, recorder.RecorderError, OSError):
             proof = None
         point = self.watched_step if proof and proof[1] else None
+        if (event['keys'] == 'Delete' and proof and proof[1] and watched
+                and watched['node'].get('role') == 'textfield'
+                and (watched.get('_typing_seen') or point and point['action'] == 'teach-target')):
+            # A field click identifies the editor but cannot reproduce its
+            # caret offset. Keep the resulting observed value from this edit.
+            return self.handle(dict(kind='typing', at=event['at']))
+        # A virtual editor shares its native HWND. Retain its proven identity
+        # for adjacent edit keys, without sampling the value changed by Delete.
+        prior = watched or getattr(self, '_edit_focus', None)
+        self._edit_focus = (prior if prior and prior.get('_key_virtual_focus') and proof and proof[1]
+                            and event['keys'] in key_chords.EDIT_KEYS else None)
         self.freeze_watch(event['at'])
         self.option_history.clear()
         if proof is None:
             self.model.manual('', 'keyboard_transition_needs_review')
             return
-        if proof[0] is None:
+        if proof[0] is None or not key_chords.allowed_target(event['keys'], proof[0]['locator']):
             self.model.add(dict(manual('keyboard_transition_needs_review'), keys=event['keys']))
             return
         step = dict(id=uuid.uuid4().hex, action='press-key', keys=event['keys'], label=event['keys'],
@@ -1208,7 +1291,17 @@ class _Worker(recorder.CaptureWorker):
                     and next(reversed(self.model.steps)) == point['id'] and self.model.steps[point['id']]['action'] == 'teach-target'):
                 step['id'] = point['id']
                 self.model.times[step['id']] = event['at']
+            elif self.model.steps:
+                try:
+                    activation = self._editor_activation(event, proof[0])
+                except (bridge.BridgeError, OSError):
+                    activation = None
+                if activation and activation == next(reversed(self.model.steps)):
+                    step['id'] = activation
+                    self.model.times[activation] = event['at']
             self.model.add(step)
+            if event['keys'] in key_chords.EDIT_KEYS and getattr(self, '_edit_started', None) is None:
+                self._edit_started = event['at']
 
     def _capture_submit(self, event):
         """An observed Enter on a writable focused field becomes an explicit submit."""
@@ -1407,6 +1500,9 @@ class _Worker(recorder.CaptureWorker):
         # Manual first clicks don't return an ID from the base worker. Keep the actual
         # step and pre-press sample so a paired second click only replaces that step.
         previous = self.recent_click
+        if (down.get('scope_proven') is True and down.get('action') == 'click' and not down.get('double')
+                and down.get('window') == self.binding.hwnd and down.get('hit_window')):
+            previous['editor_activation'] = down['hit_window']
         with self.model.lock:
             last = next(reversed(self.model.steps), None)
             if previous['step_id'] is None and last and self.model.times[last] == down['at']:
@@ -1523,6 +1619,10 @@ class _Worker(recorder.CaptureWorker):
 
     def step(self, action, observation, kind='element', point=None):
         result = super().step(action, observation, kind, point)
+        if action == 'set-value' and observation.get('_replace_keys_since') is not None:
+            result['_replace_keys_since'] = observation['_replace_keys_since']
+        if action == 'click' and 'hosted_window' in observation:
+            result['hosted_window'] = observation['hosted_window']
         label = observation['node'].get('semantic_label')
         if label and observation['node'].get('secure') is False:
             result['field_label'] = label
@@ -1683,6 +1783,42 @@ class _Worker(recorder.CaptureWorker):
                 break
         return observation
 
+    def _unnamed_button(self, event, observation):
+        """A unique immediate parent-child relationship survives reordered buttons and DPI changes."""
+        import control_lookup
+        node = observation['node']
+        if (observation['window'] != self.binding.hwnd or node.get('secure') is not False
+                or node.get('enabled') is not True or 'Click' not in node.get('available_actions', ())):
+            return None
+        root, element = observation['root'], observation['element']
+        try:
+            parent = self.uia.parent(element)
+            if parent is None:
+                return None
+            control_lookup.ancestry(self.uia, parent, root, pid=self.binding.pid)
+            locator = self.uia.locator(parent, root)
+            identity = learned_tasks._selector(locator)
+            if not identity:
+                return None
+            if locator.get('ancestors'):
+                identity['ancestors'] = [learned_tasks._selector(item) for item in locator['ancestors']]
+            selector = dict(role=node['role'], parent=identity)
+            layout = control_lookup.relative_bounds(self.uia, parent, element)
+            if layout is not None:
+                selector['layout'] = layout
+            current = control_lookup.resolve(self.binding, self.uia, selector, root=root)
+            if not self.uia.same(current, element):
+                return None
+            box = self.uia.bounds(element)
+            if not recorder._inside(box, event['x'], event['y']):
+                return None
+            point = [round((event[axis] - box[axis]) * 10000 / max(1, box[size]-1))
+                     for axis, size in (('x','width'), ('y','height'))]
+            return dict(id=uuid.uuid4().hex, action='visual-click', label='녹화한 버튼 누르기',
+                        visual=dict(surface='uia-control-point', selector=selector, point=point))
+        except (bridge.BridgeError, OSError):
+            return None
+
     def capture_action(self, event, observation):
         pointed = None
         if event['action'] == 'right-click':
@@ -1747,6 +1883,13 @@ class _Worker(recorder.CaptureWorker):
                 self.freeze_watch(event.get('at'))
                 self.model.manual('', 'protected_input_not_recorded')
                 return
+            if event['action'] == 'click' and node.get('role') in ('button', 'checkbox') and not (
+                    node.get('automation_id') or node.get('name') or recorder._locator_valid(node.get('locator'))):
+                step = self._unnamed_button(event, observation)
+                if step is not None:
+                    self.freeze_watch(event.get('at'))
+                    self.model.add(step)
+                    return step['id']
             if (event['action'] == 'click' and node.get('role') == 'listitem'
                     and self.combo_for(observation) is None
                     and (_semantic_list_selection(node) or self._unique_list_selection(observation))):
@@ -1856,6 +1999,7 @@ class CaptureSession:
         from visual_target import HoverTracker
         self.rows = self.worker.row_tracker = Tracker(self.binding, self.notes)
         self.visual = self.worker.visual_tracker = HoverTracker(self.binding)
+        self.rows.on_foreign = self.visual.remember_renderer
         self.pump = _RowHookPump(_HookWindows(self.binding), bridge, self.events, self.notices)
         self.pump.row_tracker = self.rows
         self.pump.visual_tracker = self.visual
@@ -2152,7 +2296,7 @@ def saved_recording_actions(receipt, *, notice=''):
                                                           pady=(round(4 * scale), round(16 * scale)))
     card = ttk.Frame(frame, padding=round(16 * scale), style='Card.TFrame')
     card.grid(row=2, column=0, columnspan=2, sticky='ew')
-    ttk.Label(card, text=task['name'], wraplength=round(400 * scale),
+    ttk.Label(card, text=task.get('display_name') or task['name'], wraplength=round(400 * scale),
               style='Card.Section.TLabel').pack(anchor='w')
     ttk.Label(card, text=f"{len(task['steps'])}개 단계 저장됨", style='Card.Muted.TLabel').pack(anchor='w', pady=(round(6 * scale), 0))
     ttk.Label(frame, text=notice or '수정하거나 처음부터 다시 녹화하면 새 사본으로 저장합니다.',
@@ -2178,7 +2322,8 @@ def saved_recording_actions(receipt, *, notice=''):
 
 
 def capture(binding, *, title, save_recording=None, save_draft=None, initial_draft=None, initial_step=None,
-            on_ready=None, locate_window=None, section=None, parent=None, replace_rows=None, tk_owner=None):
+            on_ready=None, locate_window=None, section=None, parent=None, replace_rows=None, tk_owner=None,
+            recording_name=None, select_name=None, name_label='녹화 이름'):
     """Block while the user records from a small, local start/finish window."""
     import tkinter as tk
     from tkinter import ttk
@@ -2227,6 +2372,28 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
     status_line.grid(row=1, column=0, sticky='w', pady=(px(3), 0))
     primary = ttk.Frame(header)
     primary.grid(row=0, column=1, rowspan=2, sticky='ne', padx=(px(12), 0))
+    name_entry = None
+    if select_name is not None:
+        name_row = ttk.Frame(header)
+        name_row.grid(row=2, column=0, columnspan=2, sticky='ew', pady=(px(9), 0))
+        ttk.Label(name_row, text=name_label, style='Muted.TLabel').pack(side='left', padx=(0, px(12)))
+        name_entry = ttk.Entry(name_row, name='recording_name')
+        name_entry.insert(0, recording_name)
+        name_entry.pack(side='left', fill='x', expand=True)
+
+    def show_name_error(error):
+        from review_drafts import name_error
+        message.set(name_error(error))
+        name_entry.focus_set()
+
+    def accept_name():
+        if name_entry is not None:
+            try:
+                select_name(name_entry.get())
+            except learned_tasks.TaskError as error:
+                show_name_error(error)
+                return False
+        return True
     if section:
         first, last = section
         if first > last:
@@ -2970,6 +3137,8 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         nonlocal result
         if review is not None or session.started:
             return
+        if not accept_name():
+            return
         remaining = learned_tasks.MAX_STEPS - len(completed_steps)
         if remaining < 1:
             message.set(f'최대 {learned_tasks.MAX_STEPS}단계에 도달했습니다. 마치고 검토를 누르세요.')
@@ -3217,6 +3386,8 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         nonlocal result
         if review is None or not review['steps']:
             return
+        if not accept_name():
+            return
         try:
             flush()  # store() keeps even uncompiled text, including the active entry.
             receipt = persist_review(review['steps'])
@@ -3224,6 +3395,9 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
             # This is the persistence boundary: leave the editor and inputs
             # alive after disk errors and unexpected serializer failures alike.
             code = getattr(exc, 'code', 'task_store_unavailable' if isinstance(exc, OSError) else 'recording_save_failed')
+            if name_entry is not None and code in ('task_already_exists', 'invalid_task_name', 'recording_name_reserved'):
+                show_name_error(exc)
+                return
             number = getattr(exc, 'step_number', None)
             location = f'{number}단계 ' if number else ''
             message.set(f'교체 내용을 적용하지 못했습니다 ({exc}). 기록한 동작을 확인하세요.' if replace_rows else
@@ -3336,6 +3510,9 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
     update_phase()
     if review is not None:
         focus_instruction_after_idle()
+    elif name_entry is not None:
+        name_entry.focus_set()
+        name_entry.selection_range(0, 'end')
     def resize(event):
         if event.widget is root:
             status_line.configure(wraplength=max(px(160), event.width - primary.winfo_reqwidth() - px(60)))

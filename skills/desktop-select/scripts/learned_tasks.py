@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import json
 import ntpath
@@ -874,6 +874,8 @@ def _convert(raw, *, allow_point=False):
     role = selector['role']
     match = 'automation_id' if 'automation_id' in selector else 'name'
     step = {'target': selector[match], 'role': role, 'match': match}
+    if 'hosted_window' in raw:
+        step['hosted_window'] = deepcopy(raw['hosted_window'])
     if role in INVOKE and match == 'automation_id' and _text(locator.get('name')):
         step['command_name'] = locator['name']
     if _text(raw.get('field_label'), 200):
@@ -932,6 +934,7 @@ CAPTURE_COMMANDS = frozenset({'field-input', 'submit', 'press-key', 'choose-item
 
 _KEY_SPELLINGS = {
     'Tab': r'(?:Tab|탭)', 'Esc': r'(?:Esc(?:ape)?|이스케이프)', 'Enter': r'(?:Enter|Return|엔터)',
+    'Delete': r'(?:Delete|Del|딜리트)',
     'Ctrl': r'(?:Ctrl|Control|컨트롤)', 'Shift': r'(?:Shift|시프트|쉬프트)', 'Alt': r'(?:Alt|알트)',
     'Left': r'(?:Left|왼쪽\s*(?:방향|화살표)?)', 'Right': r'(?:Right|오른쪽\s*(?:방향|화살표)?)',
     'Up': r'(?:Up|위(?:쪽)?\s*(?:방향|화살표)?)', 'Down': r'(?:Down|아래(?:쪽)?\s*(?:방향|화살표)?)',
@@ -960,7 +963,7 @@ def _capture_command(raw):
         return None
     if action == 'press-key':
         import key_chords
-        if ('window' in source or not isinstance(role, str) or role not in key_chords.TARGET_ROLES
+        if ('window' in source or not isinstance(role, str) or not key_chords.allowed_target(raw.get('keys'), locator)
                 or not key_chords.virtual_keys(raw.get('keys'))):
             return None
     elif not ((action == 'set-value' and role == 'textfield' and 'anchor' in locator)
@@ -969,7 +972,7 @@ def _capture_command(raw):
                 and not any(a.get('role') == 'combobox' for a in chain))):
         return None
     from copy import deepcopy
-    if 'anchor' in locator:
+    if 'anchor' in locator or 'focused_class' in locator:
         selector = deepcopy(locator)
     else:
         selector = _selector(locator)
@@ -996,7 +999,7 @@ def _capture_command(raw):
 def _validate_capture_command(step):
     from python_workflow import validate_selector
     selector = step.get('selector')
-    validate_selector(selector)
+    validate_selector(selector, key_target=step['action'] == 'press-key')
     allowed = {'action', 'selector', 'label', 'instruction', 'instruction_draft', 'alias', 'description', 'window_context'}
     if not _text(step.get('label'), 200):
         raise TaskError('invalid_task_target')
@@ -1014,7 +1017,7 @@ def _validate_capture_command(step):
     elif step['action'] == 'press-key':
         import key_chords
         allowed.add('keys')
-        if selector['role'] not in key_chords.TARGET_ROLES or not key_chords.virtual_keys(step.get('keys')):
+        if not key_chords.allowed_target(step.get('keys'), selector) or not key_chords.virtual_keys(step.get('keys')):
             raise TaskError('invalid_key_chord')
     elif step['action'] == 'choose-item':
         if selector['role'] not in CHOOSE:
@@ -1066,9 +1069,10 @@ def _command_instruction(step, sentence, mode=None, argument=None):
         # Keep an edit attached to the witnessed chord. A different key or a
         # conditional instruction remains editable until its intent is resolved.
         chord = r'\s*\+\s*'.join(_KEY_SPELLINGS.get(key, re.escape(key)) for key in step['keys'].split('+'))
+        delete_purpose = r'|눌러서\s*삭제(?:해\s*(?:줘|주세요))?' if step['keys'] == 'Delete' else ''
         match = re.fullmatch(
-            rf'(?:(?P<subject>.+?)(?:에서|에)\s*)?{chord}(?:\s*키)?(?:을|를)?\s*'
-            rf'(?:누르기|누르세요|누른다|눌러(?:\s*(?:줘|주세요))?|입력(?:해\s*(?:줘|주세요))?)?[.!。]?'
+            rf'(?:(?P<subject>.+?)(?:에서|에)\s*)?{chord}(?:\s*(?:키보드|키))?(?:을|를)?\s*'
+            rf'(?:누르기|누르세요|누른다|눌러(?:\s*(?:줘|주세요))?|입력(?:해\s*(?:줘|주세요))?{delete_purpose})?[.!。]?'
             rf'|(?:press|send)\s+{chord}[.!]?', sentence, re.I)
         if not match or _conditional_sentence(sentence):
             return dict(mode='draft', text=sentence)
@@ -1745,7 +1749,9 @@ def summary(plan):
             'row', 'row_hint', 'recorded_row', 'row_cue', 'context', 'visual', 'visual_hint')}
         if location := row_location(step):
             item['row_location'] = location
-        if 'visual_hint' in step or 'visual' in step:
+        if step.get('visual', {}).get('surface') == 'uia-control-point':
+            item['control_point'] = step['visual']
+        elif 'visual_hint' in step or 'visual' in step:
             item['has_visual_hint'] = True
         if 'context' in step:
             item['menu_path'] = step['context']['menu']['path']
@@ -1977,6 +1983,12 @@ def _validate_step(s, parameters):
             raise TaskError('invalid_task_step')
         return
     allowed = {'action', 'role', 'target', 'match', 'ancestors', 'within', 'label', 'command_name', *annotation}
+    if 'hosted_window' in s:
+        from hosted_control import valid
+        if (s['action'] != 'open' or s.get('expand') or s.get('role') != 'button'
+                or s.get('match') not in ('automation_id', 'name') or not valid(s['hosted_window'])):
+            raise TaskError('invalid_hosted_window')
+        allowed.add('hosted_window')
     if 'wait_after' in s:
         allowed.add('wait_after')
         if (s.get('action') != 'open' or s.get('expand') or s.get('role') not in INVOKE
@@ -2122,11 +2134,71 @@ def _deny_redirect(path):
         raise TaskError('redirected_task_path')
 
 
+@contextmanager
+def _store_lock(path):
+    _deny_redirect(path)
+    with path.open('a+b') as handle:
+        if os.name == 'nt':
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def _recording_names(directory):
+    """Public names keyed by the original identifiers used in trial receipts and bindings."""
+    path = directory / '.recording-names'
+    _deny_redirect(path)
+    try:
+        with path.open('rb') as handle:
+            data = handle.read(MAX_FILE_BYTES + 1)
+    except FileNotFoundError:
+        return {}
+    try:
+        if len(data) > MAX_FILE_BYTES:
+            raise ValueError
+        names = json.loads(data.decode('utf8'), object_pairs_hook=_unique_keys)
+        if not isinstance(names, dict):
+            raise ValueError
+        by_key = {_name(key).casefold() for key in names}
+        titles = {_name(title).casefold() for title in names.values()}
+        if (len(by_key) != len(names) or len(titles) != len(names)
+                or any(title.casefold() in by_key and key.casefold() != title.casefold()
+                       for key, title in names.items())):
+            raise ValueError
+        return names
+    except (ValueError, RecursionError) as error:
+        raise TaskError('invalid_recording_names') from error
+
+
+def display_name(name, directory=None):
+    try:
+        return _recording_names(_directory(directory)).get(_name(name), name)
+    except OSError as error:
+        raise TaskError('task_store_unavailable') from error
+
+
+def _name_taken(title):
+    error = TaskError('recording_name_reserved')
+    error.display_name = title
+    return error
+
+
 def check_new_task(name, directory=None):
     try:
         path = _directory(directory) / (_name(name) + '.json')
         _deny_redirect(path)
-        if path.exists():
+        names = _recording_names(path.parent)
+        key = name.casefold()
+        if path.exists() or any(original.casefold() == key for original in names):
+            for original, title in names.items():
+                if original.casefold() == key and title.casefold() != key:
+                    raise _name_taken(title)
+            raise TaskError('task_already_exists')
+        if any(title.casefold() == key for title in names.values()):
             raise TaskError('task_already_exists')
         return path
     except OSError as error:
@@ -2138,36 +2210,41 @@ def save_task(plan, directory=None):
     return _write_document(plan, directory)
 
 
-def _write_document(document, directory, *, replace_review=False):
-    """Publish complete JSON. Only a revision-checked review editor may replace a file."""
+def _publish_json(path, document, *, replace):
     data = (json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
     if len(data) > MAX_FILE_BYTES:
         raise TaskError('task_too_large')
+    with tempfile.NamedTemporaryFile(mode='wb', dir=path.parent, prefix='.new-', delete=False) as f:
+        temp = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            f.close()
+            temp.unlink(missing_ok=True)
+            raise
+    try:
+        if replace:
+            os.replace(temp, path)
+        elif os.name == 'nt':
+            os.rename(temp, path)   # Windows RenameFile refuses to replace an existing file.
+        else:
+            os.link(temp, path)     # Atomic exclusive publication on POSIX.
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _write_document(document, directory, *, replace_review=False):
+    """Publish complete JSON. Only a revision-checked review editor may replace a file."""
     try:
         path = _directory(directory) / (_name(document['name']) + '.json')
         _deny_redirect(path)
-        if not replace_review:
-            check_new_task(document['name'], directory)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(mode='wb', dir=path.parent, prefix='.new-', delete=False) as f:
-            temp = Path(f.name)
-            try:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            except BaseException:
-                f.close()
-                temp.unlink(missing_ok=True)
-                raise
-        try:
-            if replace_review:
-                os.replace(temp, path)
-            elif os.name == 'nt':
-                os.rename(temp, path)   # Windows RenameFile refuses to replace an existing file.
-            else:
-                os.link(temp, path)     # Atomic exclusive publication on POSIX.
-        finally:
-            temp.unlink(missing_ok=True)
+        with (nullcontext() if replace_review else _store_lock(path.parent / '.recording-names.lock')):
+            if not replace_review:
+                check_new_task(document['name'], directory)
+            _publish_json(path, document, replace=replace_review)
         return path
     except FileExistsError as error:
         raise TaskError('task_already_exists') from error
@@ -2187,7 +2264,15 @@ def read_document(name, directory=None):
         path = _directory(directory) / (_name(name) + '.json')
         _deny_redirect(path)
         if not path.is_file():
-            raise TaskError('task_not_found')
+            # Existing receipts open the original path directly. Only a lookup by
+            # an edited title needs to consult the name index.
+            key = name.casefold()
+            name = next((original for original, title in _recording_names(path.parent).items()
+                         if title.casefold() == key), None)
+            if name is None:
+                raise TaskError('task_not_found')
+            path = path.parent / (name + '.json')
+            _deny_redirect(path)
         with path.open('rb') as file:
             data = file.read(MAX_FILE_BYTES + 1)
         if len(data) > MAX_FILE_BYTES:
@@ -2198,6 +2283,8 @@ def read_document(name, directory=None):
         if plan['name'].casefold() != name.casefold():
             raise TaskError('task_name_mismatch')
         return plan
+    except FileNotFoundError as error:
+        raise TaskError('task_not_found') from error
     except (json.JSONDecodeError, UnicodeError, RecursionError) as error:
         raise TaskError('invalid_task') from error
     except OSError as error:
@@ -2220,12 +2307,13 @@ def list_tasks(directory=None):
         path = _directory(directory)
         if not path.exists():
             return []
+        titles = _recording_names(path)
         names = []
         for child in path.iterdir():
             if child.suffix.casefold() == '.json':
                 _deny_redirect(child)
                 if child.is_file():
-                    names.append(child.stem)
+                    names.append(titles.get(child.stem, child.stem))
         return sorted(names, key=str.casefold)
     except OSError as error:
         raise TaskError('task_store_unavailable') from error

@@ -199,6 +199,16 @@ class RuntimeTests(unittest.TestCase):
                                   ('press-key', 'Tab', 1.6), ('fill', 'first', 2.4)])
         self.assertEqual(end, 2.4)
 
+    def test_recorded_select_all_and_delete_share_one_interval_before_value_input(self):
+        selector = dict(automation_id='editor', role='textfield')
+        steps = [dict(action='press-key', selector=selector, keys=keys) for keys in ('Ctrl+A', 'Delete')]
+        steps.extend([dict(action='set-value', selector=selector, parameter='Text'),
+                      dict(action='set-value', selector=selector, value='next')])
+        events, end = self.key_timeline(steps, overrides={'Text': 'replacement'})
+        self.assertEqual(events, [('press-key', 'Ctrl+A', 0.8), ('press-key', 'Delete', 1.6),
+                                  ('fill', 'replacement', 2.4), ('fill', 'next', 2.4)])
+        self.assertEqual(end, 2.4)
+
     def test_explicit_workflow_waits_replace_default_key_intervals_on_either_side(self):
         key = dict(action='press-key', selector=dict(automation_id='entry', role='textfield'), keys='F5')
         for before, between, after in ((0, 0, 0), (0.2, 0.3, 1.25), (1.5, 2.5, 0.1)):

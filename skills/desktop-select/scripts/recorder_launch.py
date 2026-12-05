@@ -13,9 +13,116 @@ import subprocess
 import sys
 import time
 import traceback
+from hashlib import sha256
 
 import learned_tasks as tasks
 import storage_paths
+
+
+LIBRARY_TITLE = 'Desktop Select 녹화 관리'
+
+
+def library_key():
+    """A library for a different project or installation must never be selected."""
+    paths = (Path(__file__).resolve().parent, tasks._directory(None))
+    identity = '\0'.join(os.path.normcase(str(path)) for path in paths)
+    return 'DesktopSelect.Library.' + sha256(identity.encode('utf-8')).hexdigest()
+
+
+def mark_library(root):
+    """Tag the Tk wrapper HWND; Windows discards its properties when it closes."""
+    import ctypes as C
+    from ctypes import wintypes as W
+    user = C.WinDLL('user32')
+    user.GetAncestor.restype = W.HWND
+    hwnd = user.GetAncestor(W.HWND(root.winfo_id()), 2)
+    user.SetPropW(W.HWND(hwnd), library_key(), W.HANDLE(1))
+
+
+def _library_hwnd(bridge, key):
+    from ctypes import wintypes as W
+    user = bridge.user32
+    find = bridge._sig(user, 'FindWindowExW', W.HWND, W.HWND, W.HWND, W.LPCWSTR, W.LPCWSTR)
+    prop = bridge._sig(user, 'GetPropW', W.HANDLE, W.HWND, W.LPCWSTR)
+    hwnd = None
+    while (hwnd := find(None, hwnd, None, LIBRARY_TITLE)):
+        if prop(hwnd, key):
+            return hwnd
+    return None
+
+
+def _library_exposed(bridge, hwnd):
+    """A mapped window can be entirely behind AX; sample its actual screen surface."""
+    import ctypes as C
+    from ctypes import wintypes as W
+    user = bridge.user32
+    rect = W.RECT()
+    bounds = bridge._sig(user, 'GetWindowRect', W.BOOL, W.HWND, C.POINTER(W.RECT))
+    if user.IsIconic(hwnd) or not bounds(hwnd, C.byref(rect)):
+        return False
+    width, height = rect.right - rect.left, rect.bottom - rect.top
+    if width <= 0 or height <= 0:
+        return False
+    hits = 0
+    for row in (1, 3, 5):
+        for col in (1, 3, 5):
+            hit = bridge.window_from_point(rect.left + width * col // 6, rect.top + height * row // 6)
+            hits += bridge.root_window(hit) == hwnd
+    return hits >= 5
+
+
+def _present_library(bridge, hwnd):
+    from ctypes import wintypes as W
+    user = bridge.user32
+    if user.IsIconic(hwnd):
+        bridge._sig(user, 'ShowWindowAsync', W.BOOL, W.HWND, W.INT)(hwnd, 9)  # SW_RESTORE
+        deadline = time.monotonic() + .3
+        while user.IsIconic(hwnd) and time.monotonic() < deadline:
+            time.sleep(.015)
+    user.SetForegroundWindow(hwnd)
+    if _library_exposed(bridge, hwnd):
+        return True
+    style = bridge._sig(user, 'GetWindowLongW', W.LONG, W.HWND, W.INT)(hwnd, -20)
+    position = bridge._sig(user, 'SetWindowPos', W.BOOL, W.HWND, W.HWND,
+                           W.INT, W.INT, W.INT, W.INT, W.UINT)
+    # Raise just the library without changing its size, position, owner or keyboard focus.
+    flags = 0x0001 | 0x0002 | 0x0010 | 0x0200
+    if position(hwnd, -1, 0, 0, 0, 0, flags) and not style & 0x0008:  # HWND_TOPMOST / WS_EX_TOPMOST
+        position(hwnd, -2, 0, 0, 0, 0, flags)  # Immediately return to the normal z-order band.
+    return _library_exposed(bridge, hwnd)
+
+
+def open_library(bridge):
+    """Open the project library and return once its window is displayed, not on close."""
+    import coordination
+    bridge.set_dpi_awareness()
+    key = library_key()
+    with coordination._lease(key, 'library_start_busy'):
+        hwnd = _library_hwnd(bridge, key)
+        reused = bool(hwnd)
+        if not hwnd:
+            env = dict(os.environ)
+            env.pop('DESKTOP_SELECT_STANDALONE', None)
+            try:
+                child = subprocess.Popen(
+                    [sys.executable, '-X', 'utf8', '-B', str(Path(__file__).with_name('recorder_home.py'))],
+                    env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+            except OSError:
+                return dict(status='blocked', diagnostic='library_launch_failed', input_dispatched=False)
+            deadline = time.monotonic() + 3
+            while not (hwnd := _library_hwnd(bridge, key)):
+                if child.poll() is not None:
+                    return dict(status='blocked', diagnostic='library_launch_failed', input_dispatched=False)
+                if time.monotonic() >= deadline:
+                    return dict(status='library_starting', input_dispatched=False)
+                time.sleep(.04)
+        if not bridge.user32.IsWindowVisible(hwnd):
+            return dict(status='blocked', diagnostic='library_busy', input_dispatched=False)
+        if not _present_library(bridge, hwnd):
+            return dict(status='blocked', diagnostic='library_window_obscured', window_open=True,
+                        input_dispatched=False)
+        return dict(status='library_open', reused=reused, input_dispatched=False)
 
 
 STARTUP_WAIT_SECONDS = 8.0

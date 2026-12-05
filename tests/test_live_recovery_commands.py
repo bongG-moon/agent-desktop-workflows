@@ -66,6 +66,40 @@ class RecoveryCommandsTests(unittest.TestCase):
                 self.assertEqual(ui.call_args.kwargs['section'], (first, count))
             self.assertEqual(app.tasks.load_task(base['name'], tmp), base)
 
+    def test_continuation_editor_names_the_merged_copy(self):
+        base = recording()
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(app, 'task_directory', return_value=Path(tmp)),
+              patch.object(app, 'windows'), patch.object(app, 'pick_window'), patch.object(app.bridge, 'Binding'),
+              patch.object(app, 'guard')):
+            app.tasks.save_task(base, tmp)
+
+            def finish(_owner, storage, *, copy_destination, **_):
+                initial, select_name = copy_destination
+                self.assertEqual(initial, base['name'] + ' - 수정본')
+                for occupied in (base['name'], storage.name):
+                    with self.assertRaisesRegex(app.tasks.TaskError, 'task_already_exists'):
+                        select_name(occupied)
+                select_name('이어 녹화한 점검')
+                tail = dict(base, name=storage.name, steps=base['steps'][:1])
+                app.tasks.save_task(tail, tmp)
+                return dict(status='recorded', task=app.tasks.summary(tail))
+
+            with patch.object(app, 'edit_recording', side_effect=finish):
+                result = app.run(app.parser().parse_args(['continue-recording', '--task', base['name']]))
+            name = result['task']['name']
+            self.assertEqual(name, '이어 녹화한 점검')
+            self.assertEqual(app.tasks.load_task(name, tmp)['steps'], base['steps'] + base['steps'][:1])
+            self.assertEqual(app.tasks.load_task(base['name'], tmp), base)
+
+    def test_renamed_source_cannot_be_used_as_its_own_supplement(self):
+        base = recording()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(app, 'task_directory', return_value=Path(tmp)):
+            app.tasks.save_task(base, tmp)
+            app.review_drafts.rename_recording(base['name'], '야간 조회', tmp)
+            args = app.parser().parse_args(['continue-recording', '--task', '야간 조회', '--supplement', base['name']])
+            with self.assertRaisesRegex(app.tasks.TaskError, 'supplement_name_conflict'):
+                app.run(args)
+
     def test_current_image_must_agree_around_pointer_in_same_sized_window(self):
         def png(changed, width=64):
             data = bytearray(width * 64 * 4)

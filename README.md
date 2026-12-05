@@ -1,6 +1,6 @@
 # Desktop Select 0.4.30
 
-**Windows 단독 프로그램**은 `desktop-select-app-0.4.30-windows-x64.zip`을 풀고 **Desktop Select.exe**를 엽니다. Python과 Tk가 포함되어 있습니다. **프로젝트 연결**에서 업무 프로젝트 폴더를 고르면 같은 프로젝트의 채팅과 녹화 목록을 공유합니다.
+**Windows 단독 프로그램**은 `desktop-select-app-0.4.30-windows-x64.zip`을 풀고 **Desktop Select.exe**를 엽니다. Python과 Tk가 포함되어 있습니다. 저장 목록에서 녹화를 선택하고 **재생**을 누르면 프로그램 안에서 실행합니다. **프로젝트 연결**에서 업무 프로젝트 폴더를 고르면 같은 프로젝트의 채팅과 녹화 목록을 공유합니다.
 
 **Claude Code용 스킬**은 `desktop-select-0.4.30-windows-x64.zip`을 사용합니다. 채팅으로 녹화를 요청하거나 `desktop-select/Start.cmd`로 녹화 관리 화면을 여세요. 저장 목록에서 단계를 확인하고 바로 수정할 수 있습니다. [사용가이드](skills/desktop-select/사용가이드.md)
 

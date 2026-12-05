@@ -114,6 +114,105 @@ class ReviewDraftStorageTests(unittest.TestCase):
             late.save_recording(self.fixed_steps())
         self.assertEqual(self.path.read_bytes(), original)
 
+    def test_rename_keeps_recording_plan_and_original_key_for_previous_receipts(self):
+        store = self.editor()
+        store.save_recording(self.fixed_steps())
+        original = tasks.load_task('draft', self.directory)
+        saved = recorded_plan.get_plan(original, self.directory)
+        self.assertEqual(saved['status'], 'saved')
+        files = [self.path, recorded_plan.plan_path(original, self.directory)]
+        before = [(p.read_bytes(), p.stat().st_mtime_ns) for p in files]
+        rename = lambda old, new: review_drafts.rename_recording(old, new, self.directory)
+        self.assertEqual(rename('draft', '조건 조회'), '조건 조회')
+        self.assertEqual(tasks.list_tasks(self.directory), ['조건 조회'])
+        self.assertEqual(tasks.display_name('draft', self.directory), '조건 조회')
+        self.assertEqual(tasks.load_task('draft', self.directory), original)
+        lookup = tasks.load_task('조건 조회', self.directory)
+        self.assertEqual(lookup, original)
+        self.assertEqual(recorded_plan.get_plan(lookup, self.directory)['status'], 'loaded')
+        self.assertEqual(before, [(p.read_bytes(), p.stat().st_mtime_ns) for p in files])
+        self.assertEqual(rename('조건 조회', '조건 조회'), '조건 조회')
+        self.assertEqual(rename('조건 조회', 'draft'), 'draft')
+        self.assertEqual(tasks.list_tasks(self.directory), ['draft'])
+        with self.assertRaisesRegex(tasks.TaskError, 'task_not_found'):
+            tasks.load_task('조건 조회', self.directory)
+
+    def test_collision_invalid_name_and_failed_rename_leave_both_recordings_intact(self):
+        self.create()
+        self.create('다른 녹화')
+        rename = lambda old, new: review_drafts.rename_recording(old, new, self.directory)
+        rename('draft', '변경한 이름')
+        for name, code in (('다른 녹화', 'task_already_exists'), ('', 'invalid_task_name'),
+                           ('CON', 'invalid_task_name'), ('bad/name', 'invalid_task_name')):
+            with self.subTest(name=name), self.assertRaisesRegex(tasks.TaskError, code):
+                rename('변경한 이름', name)
+        with self.assertRaisesRegex(tasks.TaskError, 'recording_name_reserved') as error:
+            rename('다른 녹화', 'draft')
+        self.assertIn('변경한 이름', review_drafts.name_error(error.exception))
+        with patch.object(tasks.os, 'replace', side_effect=OSError('interrupted')):
+            with self.assertRaisesRegex(tasks.TaskError, 'task_store_unavailable'):
+                rename('변경한 이름', '세 번째 이름')
+        self.assertEqual(set(tasks.list_tasks(self.directory)), {'변경한 이름', '다른 녹화'})
+        self.assertEqual(self.editor('변경한 이름').initial_rows(), self.rows)
+
+    def test_new_capture_and_copy_save_the_chosen_name_and_recheck_late_collisions(self):
+        capture = self.editor('자동 이름')
+        self.assertEqual(capture.select_name('첫 번째'), '첫 번째')
+        capture.select_name('저장할 이름')
+        self.assertEqual(capture.save_recording(self.fixed_steps())['task']['name'], '저장할 이름')
+        owner = tasks.read_document('저장할 이름', self.directory)
+        copy = review_drafts.ReviewStorage('기본 사본', owner['exe'], owner['window'], self.directory, source=owner)
+        with self.assertRaisesRegex(tasks.TaskError, 'task_already_exists'):
+            copy.select_name('저장할 이름')
+        copy.select_name('다른 결과')
+        self.create('다른 결과')
+        with self.assertRaisesRegex(tasks.TaskError, 'task_already_exists'):
+            copy.save_recording(self.fixed_steps())
+        copy.select_name('최종 사본')
+        self.assertEqual(copy.save_recording(self.fixed_steps())['task']['name'], '최종 사본')
+        self.assertEqual(tasks.read_document('저장할 이름', self.directory), owner)
+        self.assertEqual(set(tasks.list_tasks(self.directory)), {'저장할 이름', '다른 결과', '최종 사본'})
+
+    def test_renamed_draft_can_save_in_place_or_under_chosen_copy_name(self):
+        self.create()
+        review_drafts.rename_recording('draft', '다듬을 초안', self.directory)
+        original_bytes = self.path.read_bytes()
+        draft = self.editor('다듬을 초안')
+        self.assertEqual(draft.name, '다듬을 초안')
+        draft.select_name('수정한 사본')
+        draft.save_draft(self.rows, 'invalid_step_instruction', 1)
+        self.assertEqual(self.path.read_bytes(), original_bytes)
+        draft.select_name('다듬을 초안')
+        draft.save_recording(self.fixed_steps())
+        self.assertEqual(set(tasks.list_tasks(self.directory)), {'다듬을 초안', '수정한 사본'})
+        self.assertEqual(tasks.load_task('다듬을 초안', self.directory), draft.saved_plan)
+        self.assertEqual(self.editor('수정한 사본').initial_rows(), self.rows)
+
+    def test_destination_becoming_a_display_name_after_prompt_cannot_be_overwritten(self):
+        pending = self.editor('신규')
+        pending.select_name('먼저 선택')
+        self.create()
+        review_drafts.rename_recording('draft', '먼저 선택', self.directory)
+        with self.assertRaisesRegex(tasks.TaskError, 'task_already_exists'):
+            pending.save_draft(self.rows, 'invalid_step_instruction', 1)
+        self.assertEqual(tasks.list_tasks(self.directory), ['먼저 선택'])
+        self.assertEqual(self.editor('먼저 선택').previous['name'], 'draft')
+
+    def test_stale_selection_does_not_rename_the_next_owner_of_a_reused_title(self):
+        self.create()
+        self.create('두 번째')
+        rename = review_drafts.rename_recording
+        rename('draft', '목록에서 선택', self.directory)
+        editing = self.editor('목록에서 선택')
+        rename('목록에서 선택', '영구 이름', self.directory)
+        rename('두 번째', '목록에서 선택', self.directory)
+        with self.assertRaisesRegex(tasks.TaskError, 'recording_name_changed'):
+            rename('목록에서 선택', '엉뚱한 이름', self.directory, expected_key='draft')
+        with self.assertRaisesRegex(tasks.TaskError, 'recording_name_changed'):
+            editing.save_recording(self.fixed_steps())
+        self.assertEqual(tasks.read_document('목록에서 선택', self.directory)['name'], '두 번째')
+        self.assertTrue(self.editor('영구 이름').previous['kind'] == review_drafts.KIND)
+
     def test_malformed_review_and_wrong_window_fail_without_replacing_it(self):
         self.create()
         original = self.path.read_bytes()
@@ -138,12 +237,15 @@ class ReviewDraftStorageTests(unittest.TestCase):
         editor = self.editor()
 
         def accept_correction(owner, *, title, initial_draft, initial_step, save_recording, save_draft, on_ready,
-                              locate_window, section, tk_owner):
+                              locate_window, section, tk_owner, recording_name, select_name, name_label):
             self.assertIsNone(tk_owner)
             self.assertIsNone(section)
             self.assertIsNone(on_ready)
             self.assertEqual(initial_draft, self.rows)
             self.assertEqual(initial_step, editor.previous['step_number'])
+            self.assertEqual(recording_name, editor.name)
+            self.assertEqual(name_label, '녹화 이름')
+            select_name(recording_name)
             return save_recording(self.fixed_steps())
 
         with (patch.object(teach_capture, 'capture', side_effect=accept_correction),

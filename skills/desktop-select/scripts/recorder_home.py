@@ -5,8 +5,10 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, simpledialog, ttk
+import uuid
 
 import learned_tasks as tasks
 import recorder_theme
@@ -38,11 +40,54 @@ def editor_child(name):
     try:
         with open(os.devnull, 'w', encoding='utf8') as sink, contextlib.redirect_stdout(sink):
             result = run_editor(name)
-        receipt = {'status': result['status'], 'name': (result.get('task') or {}).get('name'),
+        task = result.get('task') or {}
+        receipt = {'status': result['status'], 'name': task.get('display_name') or task.get('name'),
                    'diagnostic': result.get('diagnostic')}
     except Exception as exc:
         receipt = {'status': 'blocked', 'diagnostic': getattr(exc, 'code', type(exc).__name__)}
     print(json.dumps(receipt), flush=True)
+
+
+def playback_args(name, parent):
+    """Prepare the same plan and input policy used by the official trial runner."""
+    import input_policy
+    import python_workflow
+    import recorded_plan
+    from recovery import _fingerprint
+
+    doc = tasks.load_task(name)
+    plan = recorded_plan.compile_saved(doc)
+    if 'envelope' not in plan:
+        raise tasks.TaskError(plan.get('diagnostic', 'recording_requires_review'))
+    recipe = plan['envelope']['recipe']
+    args = ['try-recording', '--task=' + name, '--summary', '--trial-id', uuid.uuid4().hex,
+            '--expected-plan', _fingerprint(plan['envelope'])]
+    _, missing = python_workflow.values_for(recipe, {})
+    for field in missing:
+        value = simpledialog.askstring('재생할 값', field, parent=parent)
+        if value is None:
+            return None
+        args.append('--set=' + field + '=' + value)
+    if input_policy.profile(recipe['steps'])['physical_input_required']:
+        title = tasks.display_name(name)
+        if not messagebox.askyesno('실제 입력 허용',
+                f'“{title}”을 재생하는 동안 마우스 또는 키보드를 사용합니다.\n이번 재생에 허용할까요?',
+                parent=parent, default=messagebox.NO):
+            return None
+        args.append('--allow-physical')
+    return args
+
+
+def playback_message(receipt):
+    status = receipt.get('status')
+    if status == 'verified':
+        return '재생을 마쳤습니다. 실행 결과를 확인했습니다.'
+    if status == 'completed_unverified' and not receipt.get('stopped_at'):
+        return '녹화 동작을 전달했습니다. 결과는 작업 창에서 확인하세요.'
+    number = receipt.get('source_stopped_at') or receipt.get('stopped_at') or receipt.get('step_number')
+    place = f'{number}단계에서 ' if number else ''
+    reason = receipt.get('diagnostic') or status or '실행 결과를 받지 못했습니다'
+    return f'{place}재생이 멈췄습니다 ({reason}). 작업 창의 현재 상태를 확인하세요.'
 
 
 class RecorderHome:
@@ -51,6 +96,7 @@ class RecorderHome:
         self.projects = projects
         self.child = None
         self.current = None
+        self.current_key = None
         root.title('Desktop Select 녹화 관리')
         theme = recorder_theme.configure(root)
         scale = root.winfo_fpixels('1i') / 96
@@ -108,8 +154,23 @@ class RecorderHome:
         self.names.column('name', width=px(195), minwidth=1)
         self.names.grid(row=1, column=0, sticky='nsew')
         self.add_scrollbar(left, self.names, row=1, column=1)
-        ttk.Button(left, text='새로 고침', style='Quiet.TButton', command=self.refresh).grid(
-            row=2, column=0, sticky='w', pady=(px(10), 0))
+        name_form = ttk.Frame(left, style='Card.TFrame')
+        name_form.grid(row=2, column=0, columnspan=2, sticky='ew', pady=(px(12), 0))
+        name_form.columnconfigure(0, weight=1)
+        ttk.Label(name_form, text='녹화 이름', style='Card.Muted.TLabel').grid(
+            row=0, column=0, columnspan=2, sticky='w', pady=(0, px(4)))
+        self.name_value = tk.StringVar(name_form)
+        self.name_entry = ttk.Entry(name_form, name='recording_name', width=1, textvariable=self.name_value)
+        self.name_entry.grid(row=1, column=0, columnspan=2, sticky='ew')
+        self.rename_button = ttk.Button(name_form, name='rename_recording', text='이름 변경', width=0,
+                                        style='Home.Edit.TButton', command=self.rename_selected)
+        self.rename_button.grid(row=2, column=0, sticky='w', pady=(px(6), 0))
+        self.name_value.trace_add('write', self.update_rename_button)
+        ttk.Button(name_form, text='새로 고침', width=0, style='Quiet.TButton', command=self.refresh).grid(
+            row=2, column=1, sticky='e', pady=(px(6), 0))
+        self.name_entry.bind('<Return>', self.rename_selected)
+        self.name_entry.bind('<Escape>', self.reset_name)
+        self.names.bind('<F2>', self.focus_name)
         ttk.Separator(content, orient='vertical').grid(row=0, column=1, sticky='ns')
 
         right = ttk.Frame(content, padding=(px(20), px(16)), style='Card.TFrame')
@@ -145,9 +206,14 @@ class RecorderHome:
         self.steps.tag_configure('row', lmargin2=gutter, spacing1=px(5), spacing3=px(5))
         self.steps.grid(row=0, column=0, sticky='nsew')
         self.add_scrollbar(step_area, self.steps, row=0, column=1)
-        self.edit = ttk.Button(right, name='edit_recording', text='녹화 수정', style='Home.Edit.TButton',
+        actions = ttk.Frame(right, style='Card.TFrame')
+        actions.grid(row=4, column=0, sticky='e', pady=(px(10), 0))
+        self.play = ttk.Button(actions, name='play_recording', text='재생', style='Primary.TButton',
+                               command=self.play_selected)
+        self.play.grid(row=0, column=0, padx=(0, px(10)))
+        self.edit = ttk.Button(actions, name='edit_recording', text='녹화 수정', style='Home.Edit.TButton',
                                command=self.edit_selected)
-        self.edit.grid(row=4, column=0, sticky='e', pady=(px(10), 0))
+        self.edit.grid(row=0, column=1)
         self.notice = ttk.Label(body, style='Muted.TLabel', anchor='w', justify='left', width=1)
         self.notice.pack(fill='x', pady=(px(6), 0))
         self.notice.bind('<Configure>', self.wrap_label)
@@ -156,6 +222,18 @@ class RecorderHome:
         self.names.bind('<Double-1>', self.double_click)
         recorder_theme.fit_window(root, minimum_width=650, minimum_height=410)
         self.refresh()
+        root.bind('<Activate>', self.refresh_on_return, add='+')
+
+    def refresh_on_return(self, event):
+        if event.widget is self.root and self.child is None:
+            if self.current and self.name_value.get() != self.current:
+                return  # Preserve an unfinished name when returning to the library.
+            # Include recordings saved by the chat while this library was behind it.
+            # Preserve the replay result notice when the user returns to inspect it.
+            notice = self.notice.cget('text')
+            self.refresh()
+            if not self.notice.cget('text'):
+                self.notice.configure(text=notice)
 
     @staticmethod
     def wrap_label(event):
@@ -195,12 +273,15 @@ class RecorderHome:
             self.refresh()
 
     def refresh(self, selected=None):
-        selected = selected or self.current
+        previous_key = self.current_key
         self.current = None
+        self.current_key = None
         self.names.delete(*self.names.get_children())
         self.notice.configure(text='')
         try:
             names = tasks.list_tasks()
+            if selected is None and previous_key is not None:
+                selected = tasks.display_name(previous_key)
         except (ValueError, OSError) as exc:
             self.notice.configure(text=f'저장 목록을 읽지 못했습니다 ({exc}).')
             names = []
@@ -220,10 +301,14 @@ class RecorderHome:
         if self.current and chosen == (self.current,):
             return
         self.current = None
+        self.current_key = None
+        self.name_value.set('')
+        self.name_entry.state(['disabled'])
         self.steps.configure(state='normal')
         self.steps.delete('1.0', 'end')
         self.steps.configure(state='disabled')
         self.edit.grid_remove()
+        self.play.grid_remove()
         self.step_title.grid_remove()
         self.status.grid_remove()
         if not chosen:
@@ -258,7 +343,82 @@ class RecorderHome:
         self.steps.yview_moveto(0)
         self.edit.configure(text='초안 이어서 수정' if draft else '녹화 수정 (사본)')
         self.edit.grid()
+        if not draft:
+            self.play.grid()
         self.current = name
+        self.current_key = doc['name']
+        self.name_value.set(name)
+        self.name_entry.state(['!disabled'])
+
+    def update_rename_button(self, *_):
+        changed = self.current and self.name_value.get() != self.current
+        self.rename_button.state(['!disabled' if changed else 'disabled'])
+
+    def focus_name(self, _event=None):
+        if self.current:
+            self.name_entry.focus_set()
+            self.name_entry.selection_range(0, 'end')
+        return 'break'
+
+    def reset_name(self, _event=None):
+        self.name_value.set(self.current or '')
+        self.notice.configure(text='')
+        self.names.focus_set()
+        return 'break'
+
+    def rename_selected(self, _event=None):
+        if self.current and self.name_value.get() != self.current and self.child is None:
+            try:
+                name = review_drafts.rename_recording(self.current, self.name_value.get(), expected_key=self.current_key)
+            except (ValueError, OSError) as exc:
+                self.notice.configure(text=review_drafts.name_error(exc))
+                self.name_entry.focus_set()
+                return 'break'
+            self.refresh(name)
+            self.preview()
+            self.names.focus_set()
+            self.notice.configure(text='녹화 이름을 변경했습니다.')
+        return 'break'
+
+    def play_selected(self):
+        if not self.current_key or self.child is not None:
+            return
+        output = None
+        try:
+            args = playback_args(self.current_key, self.root)
+            if args is None:
+                return
+            script = Path(__file__).with_name('desktop_select.py')
+            # Some receipts exceed a Windows pipe buffer. A local temporary file
+            # lets the subprocess finish even when the UI thread is busy.
+            output = tempfile.TemporaryFile()
+            self.root.withdraw()
+            self.root.update_idletasks()
+            self.child = subprocess.Popen([sys.executable, '-X', 'utf8', '-B', str(script), *args],
+                    stdin=subprocess.DEVNULL, stdout=output,
+                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        except (OSError, ValueError, RuntimeError) as exc:
+            if output is not None:
+                output.close()
+            self.root.deiconify()
+            self.notice.configure(text=f'재생을 시작하지 못했습니다 ({exc}).')
+            return
+        self.root.after(100, self.play_finished, output)
+
+    def play_finished(self, output):
+        if self.child.poll() is None:
+            self.root.after(100, self.play_finished, output)
+            return
+        try:
+            output.seek(0)
+            receipt = json.load(output)
+        except (OSError, ValueError):
+            receipt = {}
+        finally:
+            output.close()
+            self.child = None
+        self.root.deiconify()
+        self.notice.configure(text=playback_message(receipt))
 
     def double_click(self, event):
         row = self.names.identify_row(event.y)
@@ -268,8 +428,8 @@ class RecorderHome:
             self.edit_selected()
 
     def edit_selected(self, _event=None):
-        if self.current:
-            self.open_editor(self.current)
+        if self.current_key:
+            self.open_editor(self.current_key)
 
     def open_editor(self, name=None):
         if self.child is not None:
@@ -319,6 +479,14 @@ def main():
         from recorder_projects import RecorderProjects
         projects = RecorderProjects()
     RecorderHome(root, projects=projects)
+    if os.name == 'nt' and projects is None:
+        from recorder_launch import mark_library
+        # Mapping the native wrapper lets a subsequent chat request reuse this window.
+        root.update_idletasks()
+        try:
+            mark_library(root)
+        except (OSError, ValueError):
+            pass  # Direct use of the library does not depend on host discovery.
     root.mainloop()
 
 

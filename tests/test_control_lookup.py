@@ -1,7 +1,9 @@
 """Native query ABI and scope contracts, without sending desktop input."""
+from copy import deepcopy
 import ctypes as C
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -184,12 +186,143 @@ class NativeTargetsTests(unittest.TestCase):
         self.assertEqual(other.reads, [])
         self.assert_closed()
 
+    def test_native_editor_requires_one_owned_focused_caret_and_never_reads_its_name(self):
+        editor = self.node('', 50033, name='contents of the editor')
+        editor.values.update({30020: 456, 30009: True, 30010: True})
+        selector = dict(role='group', focused_class='ExampleEditor')
+        with (patch.object(native, '_visible_class_children', return_value=[456]) as children,
+              patch.object(win, 'hwnd_pid', return_value=self.binding.pid) as pid,
+              patch.object(win.user32, 'IsChild', return_value=True),
+              patch.object(win, 'root_window', return_value=self.binding.hwnd),
+              patch.object(win, 'foreground', return_value=self.binding.hwnd),
+              patch.object(self.uia, 'from_handle', return_value=editor),
+              patch.object(self.uia, 'focused', return_value=editor, create=True) as focus,
+              patch.object(native, '_has_native_caret', return_value=True) as caret):
+            def resolve():
+                return native.focused_editor(self.binding, self.uia, selector, active=True, root=self.root)
+
+            self.assertIs(resolve(), editor)
+            children.return_value = [456, 789]
+            with self.assertRaisesRegex(win.BridgeError, 'focused_editor_ambiguous'):
+                resolve()
+            children.return_value = [456]
+            pid.return_value = self.binding.pid + 1
+            with self.assertRaisesRegex(win.BridgeError, 'focused_editor_outside_window'):
+                resolve()
+            pid.return_value = self.binding.pid
+            caret.return_value = False
+            with self.assertRaisesRegex(win.BridgeError, 'focused_editor_caret_changed'):
+                resolve()
+            caret.return_value = True
+            focus.return_value = self.root
+            with self.assertRaisesRegex(win.BridgeError, 'focused_editor_changed'):
+                resolve()
+            editor.values[30019] = True
+            with self.assertRaisesRegex(win.BridgeError, 'target_protected'):
+                resolve()
+        self.assertTrue({30005, 30045}.isdisjoint(editor.reads))
+
+    def test_recorded_native_editor_is_literal_and_only_available_for_keystrokes(self):
+        import python_workflow as flow
+        import learned_tasks as tasks
+        import recorded_plan
+
+        selector = dict(role='group', focused_class='ExampleEditor')
+        raw = dict(id='delete', label='Delete', action='press-key', keys='Delete',
+                   recognition=dict(target='identified', action='supported'),
+                   target=dict(kind='element', locator=selector))
+        task = tasks.from_recording('Edit test', 'Example.exe', 'Example', [raw])
+        recipe = recorded_plan.compile_plan(task)['envelope']['recipe']
+        self.assertEqual(recipe['steps'][0]['selector'], selector)
+        self.assertTrue(flow._literal_recorded_targets(flow.validate(recipe)))
+        for invalid in [dict(action='invoke', selector=selector),
+                        dict(action='set-value', selector=selector, value='value'),
+                        dict(action='press-key', keys='Delete', selector=dict(selector, name='buffer')),
+                        dict(action='press-key', keys='Delete', selector=dict(automation_id='items', role='list'))]:
+            with self.subTest(step=invalid), self.assertRaises((ValueError, win.BridgeError)):
+                flow.validate(dict(recipe, steps=[invalid]))
+
+    def test_only_anonymous_button_of_a_named_parent_preserves_the_demonstrated_press(self):
+        import learned_tasks as tasks
+        import recorded_plan
+        import teach_capture
+        parent = self.node('DetailCommands', 50026)
+        button = self.node('', 50000, parent=parent)
+        button.values.update({30031: True, 30010: True})
+        self.node('Elsewhere', 50000)
+        selector = dict(parent=dict(role='group', automation_id='DetailCommands'), role='button')
+        self.assertIs(native.resolve(self.binding, self.uia, selector, root=self.root), button)
+        spec = dict(surface='uia-control-point', selector=selector, point=[4400,3500])
+        raw = teach_capture.capture_step(dict(id='demo', label='녹화한 버튼 누르기', action='visual-click', visual=spec))
+        text = teach_capture.default_text(raw)
+        raw['instruction'] = tasks.compile_instruction(raw, text)
+        task = tasks.from_recording('Show details', 'Example.exe', 'Example', [raw])
+        self.assertEqual(task['steps'][0]['action'], 'visual-click')
+        plan = recorded_plan.compile_plan(task)
+        self.assertEqual(plan['envelope']['recipe']['steps'][0]['visual'], spec)
+        outer = dict(x=100, y=100, width=80, height=80)
+        inner = dict(x=100, y=108, width=80, height=64)
+        with patch.object(self.uia, 'bounds', side_effect=lambda el: outer if el is parent else inner, create=True):
+            checkbox = dict(selector, role='checkbox', layout=[0,1000,10000,8000])
+            self.assertIs(native.resolve(self.binding, self.uia, checkbox, root=self.root), button)
+            inner['y'] += 1
+            with self.assertRaisesRegex(win.BridgeError, 'target_role_changed'):
+                native.resolve(self.binding, self.uia, checkbox, root=self.root)
+            button.values.update({30003: 50002, 30031: False, 30041: True})
+            with self.assertRaisesRegex(win.BridgeError, 'target_changed'):
+                native.resolve(self.binding, self.uia, checkbox, root=self.root)
+            button.values.update({30003: 50000, 30031: True})
+        button.values[30019] = True
+        with self.assertRaises(win.BridgeError):
+            native.resolve(self.binding, self.uia, selector, root=self.root)
+        button.values.update({30019: False, 30010: False})
+        with self.assertRaisesRegex(win.BridgeError, 'target_changed'):
+            native.resolve(self.binding, self.uia, selector, root=self.root)
+        button.values[30010] = True
+        self.node('', 50000, parent=parent)
+        with self.assertRaisesRegex(win.BridgeError, 'target_ambiguous'):
+            native.resolve(self.binding, self.uia, selector, root=self.root)
+
     def test_multiple_role_codes_are_or_conditions(self):
         group1, group2, button = self.node('One', 50026), self.node('Two', 50033), self.node('Three', 50000)
         self.assertEqual(native.find_all(self.uia, self.root, roles=('group',)), [group1, group2])
         self.assertIn(28, self.uia.condition_slots)
         self.assertEqual(button.reads, [])
         self.assert_closed()
+
+    def test_recorded_parent_registers_offline_and_replays_a_single_step(self):
+        import learned_tasks as tasks
+        import python_workflow as flow
+        import recorded_plan
+        import teach_capture
+        selector = dict(role='button', parent=dict(role='group', automation_id='Toolbar'))
+        raw = teach_capture.capture_step(dict(id='demo', label='녹화한 버튼 누르기', action='visual-click',
+                  visual=dict(surface='uia-control-point', selector=selector, point=[3500,6000])))
+        raw['instruction'] = tasks.compile_instruction(raw, teach_capture.default_text(raw))
+        source = tasks.from_recording('Open details', 'Example.exe', 'Example', [raw])
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / 'tasks'
+            tasks.save_task(source, store)
+            with patch.object(desktop_select, 'task_directory', return_value=store):
+                recipe = recorded_plan.compile_saved(source, store)['envelope']['recipe']
+                with patch.object(flow, 'run', side_effect=AssertionError('unexpected discovery')):
+                    saved = flow.register(recipe, Path(tmp) / 'original', source_task=source)
+                    self.assertEqual(saved['target_validation'], 'recorded_evidence')
+                    changed = deepcopy(recipe)
+                    changed['steps'][0]['visual']['selector']['parent']['automation_id'] = 'Other group'
+                    destination = Path(tmp) / 'changed'
+                    with self.assertRaisesRegex(ValueError, 'recorded_workflow_mismatch'):
+                        flow.register(changed, destination, source_task=source)
+                    self.assertFalse(destination.exists())
+                for flags in ([], ['--only', '1']):
+                    with self.subTest(flags=flags), patch.object(desktop_select, 'worker_receipt',
+                            return_value=dict(status='completed_unverified', steps=[])) as worker:
+                        args = desktop_select.parser().parse_args(['replay', '--task', source['name'],
+                                      '--exe', source['exe'], '--window', source['window'], *flags])
+                        outcome = desktop_select.fast_replay(source, args, {})
+                        self.assertEqual(outcome['execution_engine'], 'saved_python_plan')
+                        worker.assert_called_once()
+                        self.assertEqual(worker.call_args.kwargs['payload']['recipe']['steps'][0]['visual']['selector'], selector)
 
     def test_exact_id_match_and_duplicate_ids_are_not_first_match(self):
         wanted = self.node()

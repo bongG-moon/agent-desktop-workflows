@@ -195,6 +195,48 @@ class SubmitActionTests(unittest.TestCase):
                     self.assertEqual([(event.ki.wVk, event.ki.dwFlags) for event in release], [(vk, 2) for vk in remaining])
                     self.assertEqual(receipt['keys_released'], len(remaining))
 
+    def test_select_all_then_delete_delivers_two_distinct_commands_to_the_focused_editor(self):
+        sent = live.win.user32.SendInput
+        sent.side_effect = lambda count, *_: count
+        for keys, expected in [('Ctrl+A', [(0x11, 0), (0x41, 0), (0x41, 2), (0x11, 2)]),
+                               ('Delete', [(0x2e, 1), (0x2e, 3)])]:
+            with self.subTest(keys=keys):
+                receipt = self.press(keys)
+                self.assertEqual(receipt['status'], 'delivered_unverified')
+                self.assertTrue(receipt['input_dispatched'])
+                self.assertEqual(receipt['effect_verification'], 'unverified')
+                self.assertEqual(receipt['keyboard_events_sent'], len(expected))
+                self.assertEqual([(event.ki.wVk, event.ki.dwFlags) for event in sent.call_args.args[1]], expected)
+        self.assertEqual(sent.call_count, 2)
+        self.element.call.assert_not_called()
+
+    def test_delete_rechecks_editor_focus_and_a_partial_pair_only_releases_delete(self):
+        sent = live.win.user32.SendInput
+        self.uia.focused.side_effect = [self.element, self.element, MagicMock()]
+        result = self.press('Delete')
+        self.assertEqual((result['status'], result['input_dispatched']), ('blocked', False))
+        sent.assert_not_called()
+        self.uia.focused.side_effect = None
+        sent.side_effect = [1, 1]
+        result = self.press('Delete')
+        self.assertEqual((result['status'], result['input_dispatched']), ('uncertain', None))
+        self.assertEqual((result['keyboard_events_sent'], result['keys_released']), (1, 1))
+        self.assertEqual([[(event.ki.wVk, event.ki.dwFlags) for event in call.args[1]]
+                          for call in sent.call_args_list], [[(0x2e, 1), (0x2e, 3)], [(0x2e, 3)]])
+
+    def test_delete_does_not_focus_another_native_editor_or_mutate_a_readonly_field(self):
+        selector = dict(role='group', focused_class='ExampleEditor')
+        self.props[30003] = 50033
+        self.uia.focused.return_value = MagicMock()
+        result = live.execute(self.binding, self.uia, self.element, selector, 'press-key', 'Delete',
+                              still_valid=self.check)
+        self.assertEqual((result['diagnostic'], result['input_dispatched']), ('focused_editor_changed', False))
+        self.element.call.assert_not_called()
+        self.props.update({30003: 50004, 30046: True})
+        self.uia.focused.return_value = self.element
+        self.assertEqual(self.press('Delete')['diagnostic'], 'key_target_readonly')
+        live.win.user32.SendInput.assert_not_called()
+
     def test_key_requires_matching_current_focus_and_rejects_unsupported_chords(self):
         other = MagicMock()
         self.uia.focused.return_value = other

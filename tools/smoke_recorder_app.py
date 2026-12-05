@@ -26,6 +26,7 @@ def save_edit(store):
     tasks.save_task(source, store)
     original = (store / (name + '.json')).read_bytes()
     sentence = 'VIEW 버튼을 클릭해줘'
+    copy_name = '매일 조회'
 
     def walk(widget):
         for child in widget.winfo_children():
@@ -39,6 +40,9 @@ def save_edit(store):
 
         def edit():
             widgets = list(walk(root))
+            name_entry = next(w for w in widgets if w.winfo_name() == 'recording_name')
+            name_entry.delete(0, 'end')
+            name_entry.insert(0, copy_name)
             entry = next(w for w in widgets if w.winfo_name() == 'instruction')
             entry.delete(0, 'end')
             entry.insert(0, sentence)
@@ -54,7 +58,21 @@ def save_edit(store):
         tk.Tk = factory
     assert result['status'] == 'recorded', result
     revised = result['task']['name']
-    assert revised != name and recorder_home.step_preview(tasks.load_task(revised)) == [sentence]
+    assert revised == copy_name and recorder_home.step_preview(tasks.load_task(revised)) == [sentence]
+    root = tk.Tk()
+    try:
+        home = recorder_home.RecorderHome(root)
+        home.refresh(revised)
+        root.update()
+        home.name_entry.delete(0, 'end')
+        home.name_entry.insert(0, '주간 조회')
+        home.rename_button.invoke()
+        root.update()
+        assert home.current == '주간 조회' and home.names.selection() == ('주간 조회',)
+        assert set(tasks.list_tasks(store)) == {name, '주간 조회'}
+        assert recorder_home.step_preview(tasks.load_task('주간 조회')) == [sentence]
+    finally:
+        root.destroy()
     assert (store / (name + '.json')).read_bytes() == original
     print(json.dumps(dict(saved=revised, isolated=True), ensure_ascii=False))
 
