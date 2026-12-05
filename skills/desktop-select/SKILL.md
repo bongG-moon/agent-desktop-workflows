@@ -34,4 +34,4 @@ python -X utf8 -B "${CLAUDE_SKILL_DIR}/scripts/desktop_select.py" try-recording 
 
 실행 결과는 영수증에서 읽는다. `verified`는 기대 상태를 확인했다는 뜻이다. `delivered_unverified`는 입력 전달까지만 확인한 상태이고, `uncertain`은 현재 효과를 확인해야 한다. 불확실한 입력이나 이미 한 조회를 다시 보내지 않는다. 파일 생성은 `verified_outputs`로 보고한다. `no_interactive_desktop`이면 `desktop_check.reason`에 따라 실행 세션과 잠금 상태를 확인한다.
 
-저장 목록은 `tasks`, 단계 조회는 `show --task "<작업명>"`, 편집은 `review --task "<작업명>" --edit`를 쓴다. 등록 없는 직접 조작은 [입력란과 명령](references/host-details.md), 이미지가 필요한 중단은 [관찰 순서](references/host-details.md#관찰-순서), 캡처 보관 위치는 `storage`의 `capture_storage`를 사용한다. 업무 데이터와 화면은 허용된 범위에서만 사용한다.
+저장 목록을 창에서 보고 수정하려면 설치 폴더의 `Start.cmd`를 실행한다. 채팅으로 목록만 볼 때는 `tasks`, 단계 조회는 `show --task "<작업명>"`, 편집은 `review --task "<작업명>" --edit`를 쓴다. 등록 없는 직접 조작은 [입력란과 명령](references/host-details.md), 이미지가 필요한 중단은 [관찰 순서](references/host-details.md#관찰-순서), 캡처 보관 위치는 `storage`의 `capture_storage`를 사용한다. 업무 데이터와 화면은 허용된 범위에서만 사용한다.

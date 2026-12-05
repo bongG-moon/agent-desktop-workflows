@@ -42,6 +42,35 @@ def choose_mode(get, mode):
 
 
 class DraftSaveUITests(unittest.TestCase):
+    def test_short_display_keeps_table_and_editor_reachable_with_save_visible(self):
+        import tkinter as tk
+        rows = [row('first', 'Mode를 N으로 설정해줘'), row('second', 'Mode를 W로 설정해줘')]
+
+        def check(root, get):
+            canvas = get('review_viewport')
+            tree, save = get('steps'), get('저장')
+            canvas.yview_moveto(0)
+            root.update_idletasks()
+            _, y, _, height = tree.bbox('first')
+            self.assertGreaterEqual(tree.winfo_rooty() + y, canvas.winfo_rooty())
+            self.assertLessEqual(tree.winfo_rooty() + y + height, canvas.winfo_rooty() + canvas.winfo_height())
+            self.assertLess(canvas.yview()[1], 1)
+            button_y = save.winfo_rooty()
+            canvas.yview_moveto(1)
+            root.update_idletasks()
+            apply = get('적용하고 다음 단계')
+            self.assertGreaterEqual(apply.winfo_rooty(), canvas.winfo_rooty())
+            self.assertLessEqual(apply.winfo_rooty() + apply.winfo_height(),
+                                 canvas.winfo_rooty() + canvas.winfo_height())
+            self.assertEqual(save.winfo_rooty(), button_y)
+            save.invoke()
+
+        def short_screen(widget):
+            return round(384 * widget.winfo_fpixels('1i') / 96)
+
+        with patch.object(tk.Misc, 'winfo_screenheight', short_screen):
+            self.review(rows, check, Mock(return_value=dict(status='saved')), Mock(), visible=True)
+
     def test_review_focus_and_explicit_next_keep_enter_available_for_composition(self):
         rows = [row('first', 'Mode를 N으로 설정해줘'), row('second', 'Mode를 N으로 설정해줘'),
                 row('third', 'Mode를 N으로 설정해줘')]

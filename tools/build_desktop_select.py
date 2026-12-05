@@ -1,14 +1,17 @@
 """Build the independent source-only Claude Code skill, without a network or compiler."""
 import argparse
 from hashlib import sha256
+import json
 from pathlib import Path
 import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / 'skills' / 'desktop-select'
-VERSION = '0.4.29'
-FILES = {name: SKILL / name for name in ('SKILL.md', '사용가이드.md', 'references/host-details.md',
+VERSION = json.loads((SKILL / 'runtime-manifest.json').read_text(encoding='utf8'))['version']
+FILES = {name: SKILL / name for name in ('SKILL.md', 'Start.cmd', 'assets/recorder.ico',
+                                         'scripts/recorder_home.py', 'scripts/recorder_projects.py',
+                                         '사용가이드.md', 'references/host-details.md',
                                          'references/recording-recovery.md', 'references/table-export.md',
                                          'references/rows-and-windows.md', 'scripts/desktop_select.py',
                                          'scripts/live_action.py', 'scripts/key_chords.py', 'scripts/targeting.py',
@@ -44,9 +47,9 @@ FILES.update({'scripts/win_bridge.py': ROOT / 'scripts/win_bridge.py', 'scripts/
 def build(destination):
     destination.mkdir(parents=True, exist_ok=True)
     out = destination / f'desktop-select-{VERSION}-windows-x64.zip'
-    # The distribution contains only text. Match committed bytes on both
-    # Windows checkouts with autocrlf and on checkouts that preserve LF.
-    contents = {name: path.read_bytes().replace(b'\r\n', b'\n') for name, path in FILES.items()}
+    # Normalize source line endings so builds match across checkouts.
+    contents = {name: path.read_bytes() if path.suffix == '.ico' else path.read_bytes().replace(b'\r\n', b'\n')
+                for name, path in FILES.items()}
     with zipfile.ZipFile(out, 'w') as archive:
         for name, data in sorted(contents.items()):
             info = zipfile.ZipInfo('desktop-select/' + name)

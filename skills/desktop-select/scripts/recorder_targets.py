@@ -157,27 +157,40 @@ def match_windows(hint, rows):
     return result
 
 
-def choose_window(hint, rows, on_ready=None):
-    """Use a unique match, or let the user choose a current window in a local picker."""
+def choose_window(hint, rows, on_ready=None, *, open_editor=None):
+    """Resolve the target and optionally hand its Tk owner to the recording editor."""
     rows = list(rows)
     matches = match_windows(hint, rows)
     if len(matches) == 1:
-        return matches[0]
+        return open_editor(matches[0], None) if open_editor else matches[0]
     try:
         import tkinter as tk
         from tkinter import ttk
     except ImportError as error:
         raise bridge.BridgeError('recorder_tk_unavailable') from error
     try:
-        return _choose_window(tk, ttk, hint, rows, on_ready)
+        if open_editor is None:
+            return _choose_window(tk, ttk, hint, rows, on_ready)
+        # Keep one interpreter alive from manual selection until recording ends.
+        # The picker is a child. The hidden main window becomes the recorder.
+        owner = tk.Tk()
+        try:
+            owner.withdraw()
+            row = _choose_window(tk, ttk, hint, rows, on_ready, parent=owner)
+            return open_editor(row, owner) if row is not None else None
+        finally:
+            try:
+                owner.destroy()
+            except tk.TclError:
+                pass  # A completed or cancelled recording already closed the owner.
     except tk.TclError as error:
         raise bridge.BridgeError('recording_ui_failed') from error
 
 
-def _choose_window(tk, ttk, hint, rows, on_ready):
+def _choose_window(tk, ttk, hint, rows, on_ready, *, parent=None):
     import recorder_theme
 
-    root = tk.Tk()
+    root = tk.Toplevel(parent) if parent is not None else tk.Tk()
     root.title('Desktop Select 녹화 대상 선택')
     theme = recorder_theme.configure(root)
     font = theme['font']
@@ -355,15 +368,19 @@ def _choose_window(tk, ttk, hint, rows, on_ready):
     root.bind('<Configure>', resize)
     root.bind('<Map>', report_ready, add='+')
     root.protocol('WM_DELETE_WINDOW', cancel)
-    root.report_callback_exception = callback_failed
+    callback_owner = parent if parent is not None else root
+    callback_owner.report_callback_exception = callback_failed
     try:
         show()
         report_ready()
-        root.mainloop()
+        if parent is None:
+            root.mainloop()
+        else:
+            parent.wait_window(root)
     finally:
         # Tk.destroy() releases widget callbacks but leaves this Python
         # attribute pointing back to its interpreter when the recorder starts.
-        del root.report_callback_exception
+        del callback_owner.report_callback_exception
     if failed:
         raise bridge.BridgeError('recording_ui_failed')
     return selected

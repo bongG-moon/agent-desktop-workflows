@@ -138,7 +138,8 @@ class ReviewDraftStorageTests(unittest.TestCase):
         editor = self.editor()
 
         def accept_correction(owner, *, title, initial_draft, initial_step, save_recording, save_draft, on_ready,
-                              locate_window, section):
+                              locate_window, section, tk_owner):
+            self.assertIsNone(tk_owner)
             self.assertIsNone(section)
             self.assertIsNone(on_ready)
             self.assertEqual(initial_draft, self.rows)

@@ -20,7 +20,6 @@ class AppRecordingEntryTests(unittest.TestCase):
                    hwnd=42, pid=13, process_started_utc_ticks='1234')
         with (tempfile.TemporaryDirectory() as folder,
               patch.object(targets, 'inventory', return_value=[row]) as inventory,
-              patch.object(targets, 'choose_window', return_value=row),
               patch.object(app.bridge, 'Binding') as binding,
               patch.object(app.bridge, 'set_dpi_awareness'),
               patch.object(app.bridge, 'UIA', side_effect=AssertionError('no UIA before Start')),
@@ -54,7 +53,6 @@ class AppRecordingEntryTests(unittest.TestCase):
         row = dict(exe_name='Example.exe', title='Title', hwnd=42, pid=13,
                    process_started_utc_ticks='1234')
         with (patch.object(targets, 'inventory', return_value=[row]) as inventory,
-              patch.object(targets, 'choose_window', return_value=row),
               patch.object(app.bridge, 'set_dpi_awareness'),
               patch.object(app.bridge, 'Binding', side_effect=app.bridge.BridgeError('target_window_mismatch')),
               patch.object(app, 'record_editor') as editor, redirect_stdout(StringIO()) as output):

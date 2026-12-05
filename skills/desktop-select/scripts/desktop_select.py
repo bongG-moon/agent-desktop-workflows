@@ -801,7 +801,7 @@ def _replay_recorded(plan, args, overrides, background):
         return tasks.replay(plan,args.exe,args.window,overrides,invoke,only=args.only)
 
 
-def edit_recording(owner, storage, *, report_ready=False, section=None):
+def edit_recording(owner, storage, *, report_ready=False, section=None, tk_owner=None):
     try:
         import tkinter
     except ImportError as error:
@@ -823,7 +823,8 @@ def edit_recording(owner, storage, *, report_ready=False, section=None):
     try:
         result = capture(owner, title=storage.title, initial_draft=storage.initial_rows(), initial_step=focus,
                          save_recording=storage.save_recording, save_draft=storage.save_draft,
-                         on_ready=ready if report_ready else None, locate_window=locate_window, section=section)
+                         on_ready=ready if report_ready else None, locate_window=locate_window, section=section,
+                         tk_owner=tk_owner)
     except tkinter.TclError as error:
         raise SelectionError('recording_ui_failed') from error
     if storage.saved_plan is not None:
@@ -860,17 +861,18 @@ def record_application(hint, name=None):
         print(json.dumps(dict(status='recorder_selection_required', app=hint,
                               input_dispatched=False)), flush=True)
 
-    row = choose_window(hint or '', inventory(), on_ready=selecting)
-    if row is None:
-        return dict(status='cancelled', input_dispatched=False)
-    # Pin the inventory's process lifetime and preserve the actual caption,
-    # including whitespace. A stale HWND must not bind to a replacement app.
-    owner = bridge.Binding(row)
-    name = name or f"녹화 {datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:6]}"
-    return record_editor(owner, name, row['exe_name'], row['title'], report_ready=True)
+    def open_editor(row, tk_owner):
+        # Preserve the selected process lifetime and full literal caption.
+        owner = bridge.Binding(row)
+        task = name or f"녹화 {datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:6]}"
+        return record_editor(owner, task, row['exe_name'], row['title'],
+                             report_ready=True, tk_owner=tk_owner)
+
+    result = choose_window(hint or '', inventory(), on_ready=selecting, open_editor=open_editor)
+    return result if result is not None else dict(status='cancelled', input_dispatched=False)
 
 
-def record_editor(owner, name, exe, title, *, report_ready=False):
+def record_editor(owner, name, exe, title, *, report_ready=False, tk_owner=None):
     try:
         storage = review_drafts.ReviewStorage(name, exe, title, task_directory())
     except tasks.TaskError as error:
@@ -882,7 +884,7 @@ def record_editor(owner, name, exe, title, *, report_ready=False):
                     host_action='continue_recording_from_saved_task',
                     continue_args=['continue-recording', '--task', name], input_dispatched=False)
     guard(owner, owner, title)
-    return edit_recording(owner, storage, report_ready=report_ready)
+    return edit_recording(owner, storage, report_ready=report_ready, tk_owner=tk_owner)
 
 
 def attach_recovery(result, name, *, prepare=False):

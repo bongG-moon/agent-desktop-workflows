@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import tkinter as tk
+from tkinter import ttk
 
 from smoke_multiwindow import DEVICE_EXE, TITLE, compile_fixture, install_skill
 from smoke_native import Fixture
@@ -19,7 +20,7 @@ from smoke_native import Fixture
 
 def pick(root, session, drive):
     from teach_capture import pick_recording_window
-    errors = []
+    errors, outcomes = [], []
     deadline = time.monotonic() + 10
 
     def visit(widget):
@@ -49,15 +50,27 @@ def pick(root, session, drive):
         if dialog is not None:
             dialog.destroy()
 
+    anchor = ttk.Frame(root, height=30)
+    anchor.pack(fill='x')
     root.after(50, tick)
     timer = root.after(12000, timeout)
     try:
-        outcome = pick_recording_window(root, session)
+        panel = pick_recording_window(anchor, session, outcomes.append)
+        root.wait_window(panel)
     finally:
         root.after_cancel(timer)
+        anchor.destroy()
     if errors:
         raise errors[0]
-    return outcome
+    return outcomes[-1] if outcomes else None
+
+
+def click_row(tree, key):
+    tree.see(key)
+    tree.update_idletasks()
+    x, y, width, height = tree.bbox(key, 'title')
+    for event in ('<ButtonPress-1>', '<ButtonRelease-1>'):
+        tree.event_generate(event, x=x+width//2, y=y+height//2)
 
 
 def exercise(skill, work):
@@ -103,7 +116,7 @@ def exercise(skill, work):
             session.start()
             stack.callback(session.cancel)
             root = tk.Tk()
-            root.geometry('240x80+40+330')
+            root.geometry('580x340+40+330')
             stack.callback(root.destroy)
             root.update()
             target, second, unrelated = 'Synthetic device Alpha', 'Synthetic device Decoy', other.ready['title']
@@ -118,17 +131,14 @@ def exercise(skill, work):
                     widgets['all_windows'].invoke()
                     return False
                 check('explicit_all_windows_adds_unrelated_fixture',unrelated in rows)
-                widgets['cancel'].invoke()
+                widgets['window_picker'].destroy()
                 return True
 
             assert pick(root,session,cancel) is None
             check('cancel_preserves_original_recording',session.active is session.primary)
 
             def choose(widgets, tree, rows):
-                tree.selection_set(rows[target])
-                tree.focus(rows[target])
-                tree.event_generate('<<TreeviewSelect>>')
-                widgets['use'].invoke()
+                click_row(tree, rows[target])
                 return True
 
             outcome = pick(root,session,choose)
@@ -178,13 +188,11 @@ def exercise(skill, work):
             def stale(widgets, tree, rows):
                 nonlocal attempted
                 if attempted:
-                    widgets['cancel'].invoke()
+                    widgets['window_picker'].destroy()
                     return True
-                tree.selection_set(rows[second])
-                tree.event_generate('<<TreeviewSelect>>')
                 manager_proc.command('reset')
                 attempted = True
-                widgets['use'].invoke()
+                click_row(tree, rows[second])
                 return False
             result = pick(root,stale_session,stale)
             check('closed_selection_never_attached',result is None and attempted

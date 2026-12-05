@@ -22,7 +22,11 @@ class OpenWindowDialogTests(unittest.TestCase):
             self.skipTest(f'Tk unavailable: {error}')
         except tk.TclError as error:
             self.skipTest(f'No Tk display: {error}')
-        self.root.withdraw()
+        from tkinter import ttk
+        self.root.geometry('640x340')
+        self.anchor = ttk.Frame(self.root, height=45)
+        self.anchor.pack(fill='x')
+        self.root.update_idletasks()
         self.addCleanup(self.root.destroy)
         primary = SimpleNamespace(binding=object())
         self.session = SimpleNamespace(choice_scope=lambda: ((primary.binding,), primary.binding), ended=False,
@@ -32,7 +36,7 @@ class OpenWindowDialogTests(unittest.TestCase):
 
     def drive(self, inspect, scan):
         deadline = time.monotonic() + 5
-        errors = []
+        errors, outcomes = [], []
         def tick():
             dialog = self.root.nametowidget('window_picker')
             widgets = {}
@@ -51,10 +55,12 @@ class OpenWindowDialogTests(unittest.TestCase):
                 self.root.after(10, tick)
         self.root.after(10, tick)
         with patch.object(capture_windows, 'window_choices', side_effect=scan, create=True):
-            result = pick_recording_window(self.root, self.session)
+            panel = pick_recording_window(self.anchor, self.session, outcomes.append)
+            self.assertIs(panel.winfo_toplevel(), self.root)
+            self.root.wait_window(panel)
         if errors:
             raise errors[0]
-        return result
+        return outcomes[-1] if outcomes else None
 
     def test_stale_choice_stays_open_and_refresh_requires_a_new_selection(self):
         selected = []
@@ -72,14 +78,17 @@ class OpenWindowDialogTests(unittest.TestCase):
             tree = w['windows']
             if not tree.get_children() or w['refresh'].instate(['disabled']):
                 return
-            if selected == ['4'] and w['use'].instate(['disabled']) and not tree.selection():
-                if self.session.active_hint:
-                    w['refresh'].invoke()
-                    self.session.active_hint = ''
-                    return
-            tree.selection_set(tree.get_children()[0])
-            tree.event_generate('<<TreeviewSelect>>')
-            w['use'].invoke()
+            if selected == ['4'] and self.session.active_hint:
+                w['refresh'].invoke()
+                self.session.active_hint = ''
+                return
+            tree.update_idletasks()
+            key = tree.get_children()[0]
+            box = tree.bbox(key, 'title')
+            if box:
+                x, y, width, height = box
+                for event in ('<ButtonPress-1>', '<ButtonRelease-1>'):
+                    tree.event_generate(event, x=x+width//2, y=y+height//2)
         self.assertEqual(self.drive(inspect, scan), 'selected')
         self.assertEqual(selected, ['4', '5'])
 
@@ -89,7 +98,7 @@ class OpenWindowDialogTests(unittest.TestCase):
             release.wait(5)
             return [self.row]
         try:
-            result = self.drive(lambda w:w['cancel'].invoke(), scan)
+            result = self.drive(lambda w:self.root.nametowidget('window_picker').destroy(), scan)
         finally:
             release.set()
         self.assertIsNone(result)

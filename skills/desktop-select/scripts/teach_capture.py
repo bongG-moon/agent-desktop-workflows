@@ -1968,177 +1968,167 @@ class CaptureSession:
         return {'status': 'cancelled', 'steps': [], 'input_dispatched': False}
 
 
-def pick_recording_window(root, session):
-    """Let the user choose a live window by title during recording."""
+def pick_recording_window(anchor, session, finished):
+    """Open a window list directly under the recorder's active-window control."""
     import tkinter as tk
-    from tkinter import ttk
+    from tkinter import font as tkfont, ttk
     from capture_windows import window_choices
-    import recorder_theme
 
-    dialog = tk.Toplevel(root, name='window_picker')
-    dialog.title('열린 창 선택')
-    dialog.transient(root)
-    theme = recorder_theme.configure(dialog)
-    scale = dialog.winfo_fpixels('1i') / 96.0
-    panel = ttk.Frame(dialog, padding=round(24 * scale))
-    panel.pack(fill='both', expand=True)
-    ttk.Label(panel, text='Desktop Select', style='Brand.TLabel').pack(anchor='w')
-    ttk.Label(panel, text='이어서 녹화할 창', style='Title.TLabel').pack(anchor='w', pady=(round(4 * scale), round(16 * scale)))
-    tools = ttk.Frame(panel)
+    root = anchor.winfo_toplevel()
+    panel = ttk.Frame(root, name='window_picker', padding=8, style='Card.TFrame', relief='solid', borderwidth=1)
+    panel.place(in_=anchor, relx=0, rely=1, y=1, relwidth=1)
+    panel.lift()
+    all_windows = tk.BooleanVar(panel, value=False)
+    notice = tk.StringVar(panel, value='')
+    tools = ttk.Frame(panel, style='Card.TFrame')
     tools.pack(fill='x')
-    status = tk.StringVar(dialog, value='')
-    all_windows = tk.BooleanVar(dialog, value=False)
-    scope_title = tk.StringVar(dialog, value='관련 창')
-    ttk.Label(tools, textvariable=scope_title, style='Section.TLabel').pack(side='left')
     include = ttk.Checkbutton(tools, name='all_windows', text='다른 프로그램의 창도 보기', variable=all_windows)
-    include.pack(side='right')
-    table = ttk.Frame(panel, style='Card.TFrame')
-    tree = ttk.Treeview(table, name='windows', show='headings', columns=('title', 'exe', 'status'),
-                        selectmode='browse', height=7, style='Steps.Treeview')
-    unit = theme['font'].measure('가')
-    for key, label, width in (('title','창 제목',unit*22), ('exe','프로그램',unit*15), ('status','상태',unit*10)):
+    include.pack(side='left')
+    refresh_button = ttk.Button(tools, name='refresh', text='새로 고침', style='Quiet.TButton')
+    refresh_button.pack(side='right')
+    table = ttk.Frame(panel)
+    table.pack(fill='both', expand=True, pady=4)
+    rows = {}
+    tree = ttk.Treeview(table, name='windows', columns=('title','exe','status'), show='headings',
+                        selectmode='browse', height=4, style='Steps.Treeview')
+    font = tkfont.nametofont('TkDefaultFont', root=root)
+    heading = tkfont.nametofont('TkHeadingFont', root=root)
+    padding = round(24 * root.winfo_fpixels('1i') / 96)
+    for key, label, sample in (('title', '창 제목', '작업할 창의 제목'), ('exe', '프로그램', 'Application.exe'),
+                               ('status', '상태', '현재 창')):
         tree.heading(key, text=label, anchor='w')
-        tree.column(key, width=width, minwidth=70, anchor='w', stretch=key=='title')
-    scroll = ttk.Scrollbar(table, command=tree.yview)
-    tree.configure(yscrollcommand=scroll.set)
-    scroll.pack(side='right', fill='y')
+        minimum = heading.measure(label) + padding
+        tree.column(key, width=max(minimum, font.measure(sample) + padding), minwidth=minimum,
+                    stretch=key=='title', anchor='w')
+    scrollbar = ttk.Scrollbar(table, command=tree.yview)
+    scrollbar.pack(side='right', fill='y')
+    tree.configure(yscrollcommand=scrollbar.set)
     tree.pack(side='left', fill='both', expand=True)
-    status_label = ttk.Label(panel, textvariable=status, style='Muted.TLabel', wraplength=round(560 * scale))
-    footer = ttk.Frame(panel)
-    footer.pack(side='bottom', fill='x', pady=(round(16 * scale), 0))
-    status_label.pack(side='bottom', fill='x', pady=(round(8 * scale), 0))
-    table.pack(fill='both', expand=True, pady=(round(12 * scale), 0))
-    rows, result = {}, None
-    loading, scheduled = False, None
+    footer = ttk.Frame(panel, style='Card.TFrame')
+    footer.pack(fill='x')
+    notice_label = ttk.Label(footer, textvariable=notice, style='Card.Muted.TLabel')
+    notice_label.pack(side='left', fill='x', expand=True)
+    notice_label.bind('<Configure>', lambda event: notice_label.configure(wraplength=max(1, event.width)))
+    scheduled = pending_collect = None
 
-    def close(value=None):
-        nonlocal result, scheduled
-        result = value
-        if scheduled is not None:
-            root.after_cancel(scheduled)
-            scheduled = None
-        dialog.destroy()
+    def close(result=None):
+        panel.destroy()
+        finished(result)
 
-    def chosen():
-        selected = tree.selection()
-        return rows.get(selected[0]) if selected else None
-
-    def selection_changed(*_):
-        item = chosen()
-        usable = item and not item['ambiguous'] and not loading
-        use.state(['!disabled'] if usable else ['disabled'])
-        if item and item['ambiguous']:
-            status.set('같은 프로그램에 같은 제목의 창이 있습니다. 제목을 구분한 뒤 새로 고침하세요.')
-        elif item:
-            status.set(item['title'])
-
-    def select(*_):
-        item = chosen()
+    def select(key):
+        item = rows.get(key)
         if session.ended:
             close()
-        elif item and not loading and not item['ambiguous']:
-            try:
-                session.active_hint = ''
-                if session.connect_choice(item):
-                    close('selected')
-                else:
-                    tree.selection_remove(*tree.selection())
-                    use.state(['disabled'])
-                    status.set(session.active_hint or '창이 바뀌었습니다. 새로 고침한 뒤 다시 선택하세요.')
-            except (bridge.BridgeError, OSError, ValueError):
-                tree.selection_remove(*tree.selection())
-                use.state(['disabled'])
-                status.set('창을 연결하지 못했습니다. 새로 고침한 뒤 다시 선택하세요.')
+        elif item and item['ambiguous']:
+            notice.set('같은 프로그램에 같은 제목의 창이 있습니다. 창 제목을 구분하세요.')
+        elif item:
+            if session.connect_choice(item):
+                close('selected')
+            else:
+                notice.set(session.active_hint or '창이 바뀌었습니다. 목록을 새로 고치세요.')
         return 'break'
 
     def refresh(*_):
-        nonlocal loading, scheduled
-        if loading:
-            return
+        nonlocal scheduled, pending_collect
         if session.ended:
             close()
             return
-        loading = True
-        tree.delete(*tree.get_children())
+        if scheduled is not None:
+            return
         rows.clear()
-        use.state(['disabled'])
-        reload_button.state(['disabled'])
+        tree.delete(*tree.get_children())
         include.state(['disabled'])
-        show_all = all_windows.get()
-        scope_title.set('모든 창' if show_all else '관련 창')
-        status.set('열린 창을 찾고 있습니다…')
+        refresh_button.state(['disabled'])
+        notice.set('열린 창을 찾고 있습니다…')
         connected, active = session.choice_scope()
+        show_all = all_windows.get()
         scanned = queue.SimpleQueue()
 
         def scan():
+            # Only native bindings, options and the result queue cross threads.
             try:
                 scanned.put(window_choices(connected, active, all_windows=show_all))
             except Exception:
                 scanned.put(None)
 
         def collect():
-            nonlocal loading, scheduled
+            nonlocal scheduled, pending_collect
             scheduled = None
-            if not dialog.winfo_exists():
-                return
             if session.ended:
                 close()
                 return
             try:
                 choices = scanned.get_nowait()
             except queue.Empty:
-                scheduled = root.after(40, collect)
+                scheduled = panel.after(40, pending_collect)
                 return
-            loading, scheduled = False, None
-            reload_button.state(['!disabled'])
+            pending_collect = None
             include.state(['!disabled'])
+            refresh_button.state(['!disabled'])
             if choices is None:
-                status.set('창 목록을 읽지 못했습니다. 새로 고침하세요.')
+                notice.set('목록을 읽지 못했습니다. 새로 고침하세요.')
                 return
+            status_width = tree.column('status', 'minwidth')
+            exe_width = tree.column('exe', 'minwidth')
+            exe_budget = max(exe_width, round(anchor.winfo_width() * .32))
             for item in choices:
-                tags = []
-                if item['current']:
-                    tags.append('현재 녹화 창')
-                elif item['connected']:
-                    tags.append('연결됨')
-                if item['minimized']:
-                    tags.append('최소화')
-                if item['ambiguous']:
-                    tags.append('동일 제목')
-                key = tree.insert('', 'end', values=(item['title'], item['exe'], ', '.join(tags)))
+                status = '현재 창' if item['current'] else '연결됨' if item['connected'] else ''
+                tags = [status, '최소화' if item['minimized'] else '', '동일 제목' if item['ambiguous'] else '']
+                status = ', '.join(filter(None, tags))
+                status_width = max(status_width, font.measure(status) + padding)
+                exe_width = max(exe_width, min(exe_budget, font.measure(item['exe']) + padding))
+                key = tree.insert('', 'end', values=(item['title'], item['exe'], status))
                 rows[key] = item
-            status.set('이어서 녹화할 창을 선택하세요.' if choices else '현재 선택할 창이 없습니다.')
+            tree.column('exe', width=exe_width)
+            tree.column('status', width=status_width)
+            notice.set('창을 선택하면 그 창에서 이어서 녹화합니다.' if choices else '선택할 창이 없습니다.')
 
         threading.Thread(target=scan, name='desktop-select-window-list', daemon=True).start()
-        scheduled = root.after(0, collect)
+        pending_collect = collect
+        scheduled = panel.after(0, pending_collect)
 
-    reload_button = ttk.Button(footer, name='refresh', text='새로 고침', command=refresh)
-    reload_button.pack(side='left')
-    ttk.Button(footer, name='point', text='화면에서 가리키기', command=lambda:close('point')).pack(side='left', padx=4)
-    use = ttk.Button(footer, name='use', text='이 창 선택', command=select, style='Primary.TButton')
-    use.pack(side='right')
-    ttk.Button(footer, name='cancel', text='취소', command=close, style='Quiet.TButton').pack(side='right', padx=4)
+    def dismiss_outside(event):
+        widget = event.widget
+        if (isinstance(widget, tk.Misc) and not str(widget).startswith(str(panel) + '.')
+                and widget != panel and not str(widget).startswith(str(anchor) + '.') and widget != anchor):
+            close()
+
+    outside = root.bind('<ButtonPress-1>', dismiss_outside, add='+')
+    escape = root.bind('<Escape>', lambda _: close(), add='+')
+
+    def destroyed(event):
+        nonlocal pending_collect
+        if event.widget is panel:
+            if scheduled is not None:
+                panel.after_cancel(scheduled)
+            pending_collect = None
+            root.unbind('<ButtonPress-1>', outside)
+            root.unbind('<Escape>', escape)
+
+    panel.bind('<Destroy>', destroyed)
+    ttk.Button(footer, name='point', text='화면에서 가리키기', style='Quiet.TButton',
+               command=lambda: close('point')).pack(side='right')
+    pressed = None
+
+    def mouse_down(event):
+        nonlocal pressed
+        pressed = tree.identify_row(event.y) if tree.identify_region(event.x, event.y) in ('tree', 'cell') else None
+
+    def mouse_up(event):
+        nonlocal pressed
+        key, pressed = pressed, None
+        if key and key == tree.identify_row(event.y) and tree.identify_region(event.x, event.y) in ('tree', 'cell'):
+            return select(key)
+
+    tree.bind('<ButtonPress-1>', mouse_down)
+    tree.bind('<ButtonRelease-1>', mouse_up)
+    tree.bind('<Return>', lambda _: select(tree.focus()))
+    tree.bind('<F5>', refresh)
+    refresh_button.configure(command=refresh)
     include.configure(command=refresh)
-    recorder_theme.fit_window(dialog, minimum_width=600, minimum_height=360)
-    tree.bind('<<TreeviewSelect>>', selection_changed)
-    tree.bind('<Return>', select)
-    # A double click in empty space must not act on a previously selected row.
-    tree.bind('<Double-1>', lambda e:select() if tree.identify_row(e.y) in tree.selection() else None)
-    dialog.bind('<Escape>', lambda _:close())
-    dialog.bind('<F5>', refresh)
-    dialog.protocol('WM_DELETE_WINDOW', close)
-    dialog.grab_set()
     tree.focus_set()
     refresh()
-    try:
-        root.wait_window(dialog)
-    finally:
-        if scheduled is not None:
-            try:
-                root.after_cancel(scheduled)
-            except tk.TclError:
-                pass  # The recorder itself may have closed.
-    return result
+    return panel
 
 
 def saved_recording_actions(receipt, *, notice=''):
@@ -2188,7 +2178,7 @@ def saved_recording_actions(receipt, *, notice=''):
 
 
 def capture(binding, *, title, save_recording=None, save_draft=None, initial_draft=None, initial_step=None,
-            on_ready=None, locate_window=None, section=None, parent=None, replace_rows=None):
+            on_ready=None, locate_window=None, section=None, parent=None, replace_rows=None, tk_owner=None):
     """Block while the user records from a small, local start/finish window."""
     import tkinter as tk
     from tkinter import ttk
@@ -2203,7 +2193,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
     session = new_session() if binding is not None else None
     if session is not None:
         session.binding.check()
-    root = tk.Toplevel(parent) if parent is not None else tk.Tk()
+    root = tk_owner if tk_owner is not None else (tk.Toplevel(parent) if parent is not None else tk.Tk())
     root.title('선택 구간 다시 녹화' if replace_rows else 'Desktop Select 녹화')
     if parent is not None:
         root.transient(parent)
@@ -2215,6 +2205,8 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
     completed_steps = []
     bound_windows = {}
     picking_window = False
+    picker_panel = None
+    last_recorded_id = None
     poll_timer = point_timer = focus_timer = None
     previous_columns = None
     theme = recorder_theme.configure(root)
@@ -2225,16 +2217,16 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
     style = ttk.Style(root)
     message = tk.StringVar(value='시작을 누른 뒤 대상 창에서 원하는 순서대로 조작하세요.')
     phase = tk.StringVar(value='녹화 준비')
-    frame = ttk.Frame(root, padding=(px(24), px(20)))
+    frame = ttk.Frame(root, padding=(px(20), px(16)))
     frame.pack(fill='both', expand=True)
     header = ttk.Frame(frame)
     header.pack(fill='x')
-    heading = ttk.Frame(header)
-    heading.pack(side='left')
-    ttk.Label(heading, text='Desktop Select', style='Brand.TLabel').pack(anchor='w', pady=(0, 3))
-    ttk.Label(heading, textvariable=phase, style='Title.TLabel').pack(anchor='w')
+    header.columnconfigure(0, weight=1)
+    ttk.Label(header, textvariable=phase, style='Title.TLabel').grid(row=0, column=0, sticky='w')
+    status_line = ttk.Label(header, textvariable=message, wraplength=px(460), style='Muted.TLabel')
+    status_line.grid(row=1, column=0, sticky='w', pady=(px(3), 0))
     primary = ttk.Frame(header)
-    primary.pack(side='right')
+    primary.grid(row=0, column=1, rowspan=2, sticky='ne', padx=(px(12), 0))
     if section:
         first, last = section
         if first > last:
@@ -2246,38 +2238,91 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         ttk.Label(frame, name='recording_range', text=range_text, style='Muted.TLabel').pack(
             anchor='w', pady=(px(6), 0))
         message.set(f'작업 창을 {first}단계 직전 상태로 준비하고 ‘구간 녹화 시작’을 누르세요.')
+    controls = ttk.Frame(frame)
+    controls.pack(side='bottom', fill='x', pady=(px(12), 0))
+    compact = root.winfo_screenheight() < px(690)
+    if compact:
+        # On short displays the table and the editor share one scroll area.
+        # Save and cancel stay outside it and keep their normal focus order.
+        viewport = ttk.Frame(frame)
+        viewport.pack(fill='both', expand=True, pady=(px(8), 0))
+        canvas = tk.Canvas(viewport, name='review_viewport', background=theme['bg'],
+                           borderwidth=0, highlightthickness=0, width=px(720), height=px(420))
+        body_scroll = ttk.Scrollbar(viewport, command=canvas.yview)
+        body_scroll.pack(side='right', fill='y')
+        canvas.configure(yscrollcommand=body_scroll.set)
+        canvas.pack(side='left', fill='both', expand=True)
+        body = ttk.Frame(canvas)
+        content = canvas.create_window(0, 0, window=body, anchor='nw')
+        canvas.bind('<Configure>', lambda e: canvas.itemconfigure(content, width=e.width))
+        body.bind('<Configure>', lambda _: canvas.configure(scrollregion=canvas.bbox(content)))
+
+        def reveal_control(event):
+            widget = event.widget
+            if (not isinstance(widget, tk.Misc) or not str(widget).startswith(str(body) + '.')
+                    or not widget.winfo_ismapped()):
+                return
+            y = widget.winfo_rooty() - body.winfo_rooty()
+            top = canvas.canvasy(0)
+            height = canvas.winfo_height()
+            bottom = y + widget.winfo_height()
+            if y < top or bottom > top + height:
+                offset = y if y < top else bottom - height
+                canvas.yview_moveto(max(0, offset) / max(1, body.winfo_height()))
+
+        def wheel(event):
+            if (str(event.widget).startswith(str(body) + '.') and not
+                    isinstance(event.widget, (ttk.Treeview, ttk.Combobox))):
+                canvas.yview_scroll(-1 if event.delta > 0 else 1, 'units')
+        root.bind('<FocusIn>', reveal_control, add='+')
+        root.bind('<MouseWheel>', wheel, add='+')
+    else:
+        body = ttk.Frame(frame)
+        body.pack(fill='both', expand=True, pady=(px(8), 0))
+    body.columnconfigure(0, weight=1)
+    body.rowconfigure(1, weight=1)
     active_title = tk.StringVar(value=title)
-    active_window = ttk.Frame(frame, padding=(px(14), px(10)), style='Card.TFrame')
-    active_window.pack(fill='x', pady=(px(16), px(10)))
-    ttk.Label(active_window, text='작업 창', style='Card.Muted.TLabel').pack(side='left', padx=(0, 12))
-    window_caption = ttk.Label(active_window, textvariable=active_title, wraplength=640, style='Card.TLabel')
-    window_caption.pack(side='left')
-    status_line = ttk.Label(frame, textvariable=message, wraplength=540, style='Muted.TLabel')
-    status_line.pack(anchor='w', pady=(0, 10))
-    table = ttk.Frame(frame, style='Card.TFrame', padding=1)
-    table.pack(fill='both', expand=True)
+    active_window = ttk.Frame(body, padding=(px(12), px(6)), style='Card.TFrame')
+    active_window.grid(row=0, column=0, sticky='ew', pady=(px(6), px(8)))
+    ttk.Label(active_window, text='작업 창', style='Card.Muted.TLabel').pack(side='left', padx=(0, px(12)))
+    window_caption = ttk.Label(active_window, textvariable=active_title, wraplength=px(540), style='Card.TLabel')
+    window_caption.pack(side='left', fill='x', expand=True)
+    window_switch = ttk.Menubutton(active_window, name='switch_window', textvariable=active_title,
+                                   width=34, style='Add.TMenubutton')
+
+    def toggle_windows(_event):
+        choose_window()
+        return 'break'
+
+    for event in ('<ButtonPress-1>', '<KeyPress-Return>', '<KeyPress-space>', '<KeyPress-Down>', '<<Invoke>>'):
+        window_switch.bind(event, toggle_windows)
+    window_switch.bind('<ButtonRelease-1>', lambda _: 'break')
+    table = ttk.Frame(body, style='Card.TFrame', padding=1)
+    table.grid(row=1, column=0, sticky='nsew')
     columns = [('number', '순서' if section else '단계', 5 if section else 3), ('window', '작업 창', 12)]
     if replace_rows:
         columns.append(('target', '기록된 대상', 12))
     columns.extend([('instruction', '실행할 동작', 24 if replace_rows else 34), ('status', '상태', 9)])
     listing = ttk.Treeview(table, name='steps', columns=tuple(c[0] for c in columns),
-                           show='headings', selectmode='extended', height=7, style='Steps.Treeview')
+                           show='headings', selectmode='extended', height=3 if compact else 6, style='Steps.Treeview')
     for key, heading, chars in columns:
-        width = font.measure('가') * chars + 12
-        listing.heading(key, text=heading, anchor='w')
-        listing.column(key, width=width, minwidth=min(width, 60), stretch=key == 'instruction', anchor='w')
+        width = font.measure('가') * chars + px(12)
+        align = 'center' if key in ('number', 'status') else 'w'
+        listing.heading(key, text=heading, anchor=align)
+        listing.column(key, width=width, minwidth=min(width, px(58)), stretch=key == 'instruction', anchor=align)
     listing.tag_configure('unresolved', foreground='#9A6B28')
-    listing.tag_configure('recent', background='#EEECFF')
+    listing.tag_configure('recent', background='#F0F6F5')
     scroll = ttk.Scrollbar(table, command=listing.yview)
     listing.configure(yscrollcommand=scroll.set)
     scroll.pack(side='right', fill='y')
     listing.pack(side='left', fill='both', expand=True)
     empty_hint = ttk.Label(table, text='기록한 단계가 여기에 표시됩니다.', style='Card.Muted.TLabel')
     empty_hint.place(relx=.5, rely=.5, anchor='center')
-    selection_summary = ttk.Label(frame, name='selection_summary', style='Muted.TLabel')
-    selection_summary.pack(fill='x', pady=(6, 0))
-    window_detail = ttk.Label(frame, name='step_window', wraplength=540, style='Muted.TLabel')
-    form = ttk.Frame(frame, padding=px(18), style='Card.TFrame')
+    selection_summary = ttk.Label(body, name='selection_summary', style='Small.TLabel')
+    window_detail = ttk.Label(body, name='step_window', wraplength=px(540), style='Small.TLabel')
+    form = ttk.Frame(body, padding=(px(14), px(10)), style='Card.TFrame')
+    form.grid(row=4, column=0, sticky='ew', pady=(px(6), 0))
+    form.grid_remove()
     form.columnconfigure(1, weight=1)
     alias, instruction, argument = tk.StringVar(), tk.StringVar(), tk.StringVar()
     mode = tk.StringVar(value='문장 해석')
@@ -2291,9 +2336,9 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
     ttk.Label(form, textvariable=edit_title, style='Card.Section.TLabel').grid(row=0, column=0, columnspan=2, sticky='w')
     target_summary = tk.StringVar()
     ttk.Label(form, name='target_summary', textvariable=target_summary,
-              style='Card.Muted.TLabel').grid(row=0, column=2, sticky='e')
+              style='Card.Muted.TLabel', wraplength=px(220)).grid(row=0, column=2, sticky='e')
     sentence_entry = ttk.Entry(form, name='instruction', textvariable=instruction, width=32)
-    sentence_entry.grid(row=1, column=0, columnspan=3, pady=(10, 6), sticky='ew')
+    sentence_entry.grid(row=1, column=0, columnspan=3, pady=(px(6), px(3)), sticky='ew')
     sentence_hint = tk.StringVar()
     ttk.Label(form, name='instruction_hint', textvariable=sentence_hint,
               style='Card.Muted.TLabel', wraplength=px(540)).grid(
@@ -2319,8 +2364,6 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
     preview_button = ttk.Button(form, name='preview', textvariable=preview, style='Summary.TButton',
                                 command=lambda: toggle_value(), width=1)
     preview_button.grid(row=2, column=0, columnspan=3, sticky='ew', pady=(2, 3))
-    controls = ttk.Frame(frame)
-    controls.pack(side='bottom', fill='x', before=table, pady=(16, 0))
     shown_rows = {}
     latest_row = None
     unfinished = set()
@@ -2330,7 +2373,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
 
     def show_step_window(step, steps):
         if step is None:
-            window_detail.pack_forget()
+            window_detail.grid_remove()
             return
         scope = step.get('_capture_window', {})
         window_title = scope.get('title', title)
@@ -2348,7 +2391,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         if window_detail.cget('text') != detail:
             window_detail.configure(text=detail)
         if not window_detail.winfo_manager():
-            window_detail.pack(side='bottom', before=table, fill='x', pady=(4, 0))
+            window_detail.grid(row=3, column=0, sticky='ew', pady=(px(4), 0))
 
     def location_repairable(step):
         return (step['id'] in unfinished and
@@ -2548,19 +2591,21 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         delete_button.state(['!disabled'] if available and indices else ['disabled'])
         edit_button.state(['!disabled'] if available and len(indices) == 1 else ['disabled'])
         if not available:
-            selection_summary.configure(text='')
+            selection_summary.grid_remove()
             return
+        if not selection_summary.winfo_manager():
+            selection_summary.grid(row=2, column=0, sticky='ew', pady=(px(4), 0))
         if len(indices) > 1:
             selection_summary.configure(text=(f'{indices[0] + 1}~{indices[-1] + 1}단계 선택됨'
                                              if contiguous else '다시 녹화할 단계는 연속해서 선택하세요.'))
-            form.pack_forget()
+            form.grid_remove()
         elif indices:
             selection_summary.configure(text='Shift 키로 이어진 여러 단계를 선택할 수 있습니다.')
             if not form.winfo_manager():
-                form.pack(side='bottom', fill='x', after=controls, pady=(8, 0))
+                form.grid()
         else:
             selection_summary.configure(text='수정할 단계를 선택하세요.')
-            form.pack_forget()
+            form.grid_remove()
 
     def select_row(*_):
         nonlocal editing
@@ -2746,7 +2791,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
             listing.selection_set(key)
             listing.see(key)
         else:
-            form.pack_forget()
+            form.grid_remove()
             save.configure(state='disabled')
 
     def move_step(offset):
@@ -2827,10 +2872,8 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         message.set(f'선택한 {len(selected)}단계를 새 {answer["count"]}개 동작으로 교체했습니다. 저장하면 반영됩니다.')
 
     listing.bind('<<TreeviewSelect>>', select_row)
-    alias.trace_add('write', refresh_preview)
-    instruction.trace_add('write', change_sentence)
-    mode.trace_add('write', change_value)
-    argument.trace_add('write', change_value)
+    traces = [(var, var.trace_add('write', callback)) for var, callback in
+              ((alias, refresh_preview), (instruction, change_sentence), (mode, change_value), (argument, change_value))]
     editing_controls = ttk.Frame(form, style='Card.TFrame')
     editing_controls.grid(row=4, column=0, columnspan=3, sticky='ew', pady=(4, 0))
     edit_button = ttk.Menubutton(editing_controls, name='step_tools', text='단계 편집', style='Quiet.TMenubutton')
@@ -2844,10 +2887,8 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
     edit_button.pack(side='left')
     rerecord_button = ttk.Button(controls, name='rerecord', text='선택 구간 다시 녹화',
                                 command=relearn_step, state='disabled')
-    rerecord_button.pack(side='left', padx=(0, px(12)))
     delete_button = ttk.Button(controls, name='delete_step', text='선택 단계 삭제',
                                style='Danger.TButton', command=delete_step, state='disabled')
-    delete_button.pack(side='left', padx=(0, px(12)))
 
     def update_step_menu(step):
         step_tools.delete(0, 'end')
@@ -2958,16 +2999,19 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         focus_instruction_after_idle()
 
     def choose_window():
-        nonlocal picking_window, point_timer
+        nonlocal picker_panel
+        if picker_panel is not None:
+            picker_panel.destroy()
+            picker_panel = None
+            return
         if not isinstance(session, CaptureTrail) or not session.started or session.ended or review is not None or picking_window:
             return
-        from capture_windows import pointed_key
         original = session
-        picking_window = True
-        try:
-            choice = pick_recording_window(root, session)
-        finally:
-            picking_window = False
+        picker_panel = pick_recording_window(active_window, session, lambda choice: picked(original, choice))
+
+    def picked(original, choice):
+        nonlocal picking_window, point_timer, picker_panel
+        picker_panel = None
         if review is not None or session is not original or session.ended:
             return
         if choice == 'selected':
@@ -2977,6 +3021,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
             return
         if choice != 'point':
             return
+        from capture_windows import pointed_key
         picking_window = True
         message.set('3초 동안 이어서 녹화할 창 위에 마우스를 두세요. 클릭할 필요가 없습니다.')
         def connect_pointed():
@@ -3194,7 +3239,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         root.destroy()
 
     def tick():
-        nonlocal poll_timer
+        nonlocal poll_timer, last_recorded_id
         if review is None and session.started:
             session.poll()
             if isinstance(session, CaptureTrail):
@@ -3213,17 +3258,15 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
                     progress += ' 끝나면 ‘마치고 검토’를 누르세요.'
                 message.set(progress + (f'   ·   확인 필요 {warnings}개' if warnings else '')
                             + (f'   {hint}' if hint else ''))
-            if steps and steps[-1]['id'] != tick.last_id:
+            if steps and steps[-1]['id'] != last_recorded_id:
                 listing.see(steps[-1]['id'])
-                tick.last_id = steps[-1]['id']
+                last_recorded_id = steps[-1]['id']
         if review is None:
             poll_timer = root.after(200, tick)
 
-    tick.last_id = None
     ready_phase = '구간 녹화 준비' if section else '녹화 준비'
     recording_phase = '구간 녹화 중' if section else '녹화 중'
     begin = ttk.Button(primary, command=start, style='Primary.TButton')
-    link_window = ttk.Button(primary, text='열린 창 선택', command=choose_window)
     end = ttk.Button(primary, text='마치고 검토', command=finish, style='Primary.TButton')
     save = ttk.Button(primary, text='저장', command=save_review, style='Primary.TButton')
     add_button = ttk.Menubutton(controls, name='add_step', text='단계 추가', style='Add.TMenubutton')
@@ -3241,21 +3284,35 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
     ttk.Button(controls, text='취소', command=cancel, style='Quiet.TButton').pack(side='right')
 
     def update_phase():
-        for button in (begin, end, save, link_window):
+        nonlocal picker_panel
+        if picker_panel is not None:
+            picker_panel.destroy()
+            picker_panel = None
+        for button in (begin, end, save):
             button.pack_forget()
+        if review is not None and not rerecord_button.winfo_manager():
+            rerecord_button.pack(side='left', after=add_button, padx=(0, px(10)))
+            delete_button.pack(side='left', after=rerecord_button, padx=(0, px(10)))
+        elif review is None:
+            rerecord_button.pack_forget()
+            delete_button.pack_forget()
+        if review is None and isinstance(session, CaptureTrail) and session.started:
+            window_caption.pack_forget()
+            window_switch.pack(side='left', fill='x', expand=True)
+        else:
+            window_switch.pack_forget()
+            window_caption.pack(side='left', fill='x', expand=True)
         if review is not None:
             count = len(review['steps'])
             update_review_status(review['steps'])
             save.pack()
             if count and len(listing.selection()) == 1:
-                form.pack(side='bottom', fill='x', after=controls, pady=(8, 0))
+                form.grid()
             else:
-                form.pack_forget()
+                form.grid_remove()
         elif session.started:
             phase.set(recording_phase)
             message.set('대상 창에서 동작을 수행한 뒤 마치고 검토를 누르세요.')
-            if isinstance(session, CaptureTrail):
-                link_window.pack(side='left', padx=(0, 5))
             end.pack(side='left')
         else:
             phase.set('녹화 일시 정지' if completed_steps else ready_phase)
@@ -3267,7 +3324,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
             else:
                 begin.configure(text='구간 녹화 시작' if section else '시작')
                 begin.pack()
-        recorder_theme.fit_window(root, minimum_width=640, minimum_height=400)
+        recorder_theme.fit_window(root, minimum_width=640, minimum_height=400 if compact else 525)
 
     if review is not None:
         render(review['steps'])
@@ -3281,10 +3338,10 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         focus_instruction_after_idle()
     def resize(event):
         if event.widget is root:
-            status_line.configure(wraplength=max(210, event.width - 40))
-            window_detail.configure(wraplength=max(210, event.width - 40))
-            window_caption.configure(wraplength=max(200, event.width - 160))
-            style.configure('Summary.TButton', wraplength=max(160, event.width - 84))
+            status_line.configure(wraplength=max(px(160), event.width - primary.winfo_reqwidth() - px(60)))
+            window_detail.configure(wraplength=max(px(200), event.width - px(44)))
+            window_caption.configure(wraplength=max(px(160), event.width - px(140)))
+            style.configure('Summary.TButton', wraplength=max(px(160), event.width - px(80)))
     root.bind('<Configure>', resize)
     root.bind('<Alt-s>', start)
     root.bind('<Alt-f>', finish)
@@ -3294,7 +3351,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         result = {'status': 'blocked', 'diagnostic': 'recording_ui_failed', 'input_dispatched': False}
         root.destroy()
     callback_owner = root._root()
-    previous_callback = callback_owner.report_callback_exception
+    previous_callback = vars(callback_owner).get('report_callback_exception')
     callback_owner.report_callback_exception = failed
     if on_ready is not None:
         def report_ready(event=None):
@@ -3309,6 +3366,8 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         report_ready()  # Some window managers may have mapped the editor during setup.
     if review is None:
         poll_timer = root.after(200, tick)
+    if tk_owner is not None:
+        root.deiconify()
     try:
         if parent is None:
             root.mainloop()
@@ -3323,10 +3382,15 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
                     parent.attributes('-disabled', False)
         return result or {'status': 'cancelled', 'steps': [], 'input_dispatched': False}
     finally:
-        if parent is not None:
+        if previous_callback is None:
+            del callback_owner.report_callback_exception
+        else:
             callback_owner.report_callback_exception = previous_callback
+        for var, token in traces:
+            var.trace_remove('write', token)
         for timer in (poll_timer, point_timer, focus_timer):
             if timer:
                 root.after_cancel(timer)
+        tick = None  # Release the self-scheduling callback on the Tk thread.
         if session is not None and not session.ended:
             session.cancel()
