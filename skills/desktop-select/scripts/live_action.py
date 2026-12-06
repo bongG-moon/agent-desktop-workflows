@@ -144,17 +144,23 @@ def textfield_scope(binding, uia, element):
     return root
 
 
-def text_readback(binding, uia, element):
-    """An available ValuePattern can prove an intentional empty value as well."""
+def text_readback(binding, uia, element, *, allow_text_pattern=False):
+    """Only explicit observations may read an edit's document range."""
     unknown = {'value': None, 'value_evidence': {'status': 'unavailable', 'source': 'none'}}
     textfield_scope(binding, uia, element)
-    if element.property(30043) is not True:
+    if element.property(30043) is True:
+        source = 'value_pattern'
+        value = element.property(30045)
+    elif allow_text_pattern and element.property(30040) is True:
+        source = 'text_pattern'
+        value = provider_values.text_pattern_value(element)
+        textfield_scope(binding, uia, element)
+    else:
         return unknown
-    value = element.property(30045)
     binding.check()
     if not isinstance(value, str):
         return unknown
-    return {'value': value, 'value_evidence': {'status': 'observed', 'source': 'value_pattern'}}
+    return {'value': value, 'value_evidence': {'status': 'observed', 'source': source}}
 
 
 def _option_rows(binding, uia, combo):

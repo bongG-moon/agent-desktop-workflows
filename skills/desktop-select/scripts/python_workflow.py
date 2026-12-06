@@ -821,7 +821,7 @@ def observe_result_row(binding, uia, step, guard, *, wait_seconds, on_match=None
 
 def observe_field(binding, uia, element, role, action, expected=None):
     if role == 'textfield':
-        observed = live.text_readback(binding, uia, element)
+        observed = live.text_readback(binding, uia, element, allow_text_pattern=True)
     elif role == 'combobox':
         observed = live.combo_readback(binding, uia, element)
     else:

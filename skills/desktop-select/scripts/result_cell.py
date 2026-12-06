@@ -303,6 +303,14 @@ def _non_data_control(item):
     return role in _NON_DATA
 
 
+def _confirm_match(binding, uia, table, cell, expected):
+    # A sort can reuse a UIA peer and its bounds while we read later rows.
+    # Recheck just the matched peer, including its protection boundary.
+    chain = lookup.ancestry(uia, cell, table, pid=binding.pid)
+    require(not any(_non_data_control(item) for item in chain) and _cell_text(cell) == expected,
+            'result_cell_changed')
+
+
 def _grid_value(binding, uia, cell):
     present, value = _provider_value(cell)
     if present:
@@ -362,6 +370,8 @@ def _grid_match(binding, uia, table, window, header, expected, evidence):
     if not proved:
         return None
     require(table.property(30062) == rows and table.property(30063) == columns, 'result_grid_incomplete')
+    if rows > 1 and len(found) == 1 and not unreadable:
+        _confirm_match(binding, uia, table, found[0], expected)
     if evidence is not None:
         evidence.update(source='grid_pattern', rows_examined=rows)
         if not unreadable:
@@ -495,6 +505,8 @@ def find(binding, uia, root_element, expected, *, column=None, column_hint=None,
     if len(matches) < 2 and header is not None:
         rows = _readable_rows(binding, uia, root_element, window, header, count=grid_count,
                               matched=matches[0] if matches else None)
+        if rows > 1 and matches:
+            _confirm_match(binding, uia, root_element, matches[0], expected)
         if evidence is not None and rows:
             evidence.update(rows_examined=rows, match_count=len(matches))
         if not rows and grid_count is not None and grid_count > _MAX_GRID_ROWS:

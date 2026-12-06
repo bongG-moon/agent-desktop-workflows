@@ -1,6 +1,7 @@
 """Literal text values share registered workflows without weakening combo checks."""
 from copy import deepcopy
 from contextlib import redirect_stdout
+import ctypes as C
 from io import StringIO
 import json
 from pathlib import Path
@@ -64,6 +65,58 @@ class TextFieldActionTests(unittest.TestCase):
         observed = live.text_readback(self.binding, self.uia, self.field)
         self.assertIsNone(observed['value'])
         self.assertEqual(observed['value_evidence']['status'], 'unavailable')
+
+    def test_text_pattern_only_for_explicit_reads_without_value_pattern(self):
+        self.field.props[30040] = True
+        with patch.object(live.provider_values, 'text_pattern_value', return_value='상태 001') as read:
+            def observe():
+                return flow.observe_field(self.binding, self.uia, self.field, 'textfield', 'verify-value', '상태 001')
+            self.assertEqual(observe()['status'], 'mismatch')
+            self.field.props[30043] = False
+            self.assertIsNone(live.text_readback(self.binding, self.uia, self.field)['value'])
+            read.assert_not_called()
+            result = observe()
+            self.assertEqual((result['status'], result['value_evidence']['source']), ('verified', 'text_pattern'))
+            read.assert_called_once_with(self.field)
+            read.return_value = ''
+            self.assertEqual(observe()['status'], 'mismatch')
+            read.return_value = None
+            with self.assertRaisesRegex(flow.WorkflowError, 'value_observation_unavailable'):
+                observe()
+            self.assertFalse(self.calls)
+
+    def test_text_pattern_rechecks_protection_after_read(self):
+        self.field.props.update({30043: False, 30040: True})
+
+        def change_scope(element):
+            self.root.props[30019] = True
+            return 'discard'
+        with patch.object(live.provider_values, 'text_pattern_value', side_effect=change_scope) as read:
+            for _ in range(2):
+                with self.assertRaisesRegex(win.BridgeError, 'target_protected'):
+                    live.text_readback(self.binding, self.uia, self.field, allow_text_pattern=True)
+            read.assert_called_once_with(self.field)
+
+    def test_text_range_rejects_truncated_or_oversized_results_and_releases_resources(self):
+        def provide(slot, types, *args):
+            args[-1]._obj.value = C.addressof(buffer)
+
+        for value in ('', '001\n한글', 'a' * 10001, '가' * 4000):
+            buffer = C.create_unicode_buffer(value)
+            element, pattern, document = MagicMock(), MagicMock(), MagicMock()
+            element.call.side_effect = pattern.call.side_effect = document.call.side_effect = provide
+            with (self.subTest(length=len(value)), patch.object(win, '_Com', side_effect=[pattern, document]),
+                  patch.object(win, 'oleaut32', create=True) as ole, patch.object(win, '_sig', create=True) as sig):
+                ole.SysStringLen.return_value = len(value)
+                if len(value.encode('utf8')) > 10000:
+                    with self.assertRaisesRegex(win.BridgeError, 'observed_value_too_large'):
+                        live.provider_values.text_pattern_value(element)
+                else:
+                    self.assertEqual(live.provider_values.text_pattern_value(element), value)
+                self.assertEqual(document.call.call_args.args[2], 10001)
+                sig.return_value.assert_called_once()
+                document.close.assert_called_once()
+                pattern.close.assert_called_once()
 
     def test_missing_property_after_clear_is_not_mistaken_for_empty(self):
         self.after = lambda *args: self.field.props.update({30045: None})

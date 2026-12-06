@@ -177,6 +177,22 @@ class NativeTargetsTests(unittest.TestCase):
                             if handle.kind not in ('client', 'walker')))
         self.assertEqual(len(self.uia.buffers), len(self.uia.freed))
 
+    def test_deep_scope_agrees_for_inventory_raw_lookup_and_control_view(self):
+        self.uia.basic = lambda element: dict(role='group')
+        node = self.root
+        for _ in range(128):
+            node = self.node('', 50026, parent=node)
+        self.assertEqual(len(native.ancestry(self.uia, node, self.root)), 129)
+        self.assertTrue(win.UIA.within(self.uia, node, self.root))
+        beyond = self.node(parent=node)
+        self.assertFalse(win.UIA.within(self.uia, beyond, self.root))
+        with self.assertRaisesRegex(win.BridgeError, 'target_ancestry_incomplete'):
+            native.ancestry(self.uia, beyond, self.root)
+        node.parent_node.values[30019] = True
+        with self.assertRaisesRegex(win.BridgeError, 'target_protected'):
+            native.ancestry(self.uia, node, self.root)
+        self.assertNotIn(node, desktop_select.observe(self.binding, self.uia, identities_only=True)[1])
+
     def test_query_is_native_descendants_with_variant_by_value_and_role_filter(self):
         wanted, other = self.node(), self.node(role=50000)
         self.assertEqual(native.find_all(self.uia, self.root, automation_id='Field', roles=('combobox',)), [wanted])

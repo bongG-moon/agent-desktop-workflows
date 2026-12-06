@@ -312,6 +312,52 @@ class BackgroundReplayTests(unittest.TestCase):
         self.assertEqual('verified', report['status'])
         fixture.send.assert_not_called()
 
+    def test_legacy_mixed_replay_gates_selected_steps_before_any_window_or_input(self):
+        self.task['steps'].append(dict(action='row-launch', ordinal=1, label='첫번째 행 실행'))
+        saved = plan_fixture.plans.compile_plan(self.task)
+        with (patch.object(app, 'saved_execution_plan', return_value=saved),
+              patch.object(app.input_policy, '_interactive_desktop', return_value=False) as check,
+              patch.object(app, 'windows') as windows, patch.object(app, 'worker_receipt') as worker):
+            missing = app.run(self.args())
+            self.assertEqual(missing['diagnostic'], 'required_parameter_missing')
+            check.assert_not_called()
+            for flags in (('--set', 'Family=Hybrid'), ('--only', '4')):
+                with self.subTest(flags=flags):
+                    result = app.run(self.args(*flags))
+                    self.assertEqual(result['diagnostic'], 'no_interactive_desktop')
+                    self.assertEqual(result['blocked_steps'], [4])
+                    self.assertIs(result['input_dispatched'], False)
+                    self.assertEqual(result['steps'], [])
+                    check.assert_called_once()
+                    check.reset_mock()
+            windows.assert_not_called()
+            worker.assert_not_called()
+
+    def test_legacy_uia_selection_skips_desktop_check_even_with_later_pointer_step(self):
+        self.task['steps'].append(dict(action='row-launch', ordinal=1, label='첫번째 행 실행'))
+        receipt = dict(status='verified', input_dispatched=True, effect_verification='matched')
+        saved = plan_fixture.plans.compile_plan(self.task)
+        with (patch.object(app, 'saved_execution_plan', return_value=saved),
+              patch.object(app.input_policy, 'interactive_desktop_blocked') as check,
+              patch.object(app, 'windows'), patch.object(app, 'pick_window', return_value={'hwnd': 11}),
+              patch.object(app.coordination, 'window'),
+              patch.object(app, 'worker_receipt', return_value=receipt) as worker):
+            result = app.run(self.args('--only', '1'))
+        self.assertEqual(result['status'], 'verified')
+        self.assertEqual(worker.call_args.args[0], ['_step'])
+        check.assert_not_called()
+
+    def test_compiled_physical_replay_leaves_desktop_check_to_plan_worker(self):
+        self.task['steps'][-1] = dict(action='row-launch', ordinal=1, label='첫번째 행 실행')
+        saved = plan_fixture.plans.compile_plan(self.task)
+        with (patch.object(app, 'saved_execution_plan', return_value=saved),
+              patch.object(app.input_policy, '_interactive_desktop') as check,
+              patch.object(app, 'worker_receipt', return_value=dict(status='verified', input_dispatched=True)) as worker):
+            result = app.run(self.args('--set', 'Family=Hybrid'))
+        self.assertEqual(result['execution_engine'], 'saved_python_plan')
+        self.assertEqual(worker.call_args.args[0], ['_plan'])
+        check.assert_not_called()
+
     def test_only_scopes_profile_and_sends_background_policy_to_step_worker(self):
         self.task['steps'].append(dict(action='manual', reason='capture_target_unavailable'))
         binding = dict(hwnd=100, pid=11, title=self.task['window'])

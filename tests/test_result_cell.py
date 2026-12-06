@@ -694,6 +694,50 @@ class ResultCellTests(unittest.TestCase):
             self.execute(duplicate)
         pointer.assert_not_called()
 
+    def test_resort_during_last_column_scan_cannot_reuse_the_same_cell_address(self):
+        pointer = self.prepare_pointer()
+        row = self.node(self.grid, 50007, 'row 2', 0, 240)
+        other = self.node(row, 50020, 'Q43', 8, 36)
+        other.box['y'] += 20
+        original = other.property
+
+        def reorder_on_later_cell(key):
+            value = original(key)
+            if key == 30005:
+                self.cell.values[30005], other.values[30005] = 'Q43', 'Q42'
+            return value
+
+        for grid_pattern in (False, True):
+            with self.subTest(grid_pattern=grid_pattern), ExitStack() as stack:
+                self.cell.values[30005], other.values[30005] = 'Q42', 'Q43'
+                if grid_pattern:
+                    stack.enter_context(patch.dict(self.grid.values, {30030: True, 30038: True, 30062: 2, 30063: 2}))
+                    stack.enter_context(patch.object(result_cell.grid_provider, 'headers',
+                                                     return_value=[self.header, self.other_header]))
+                    stack.enter_context(patch.object(result_cell.grid_provider, 'column_cells',
+                                                     return_value=[self.cell, other]))
+
+                def start_resort():
+                    stack.enter_context(patch.object(other, 'property', side_effect=reorder_on_later_cell))
+
+                with self.assertRaisesRegex(win.BridgeError, 'result_cell_changed'):
+                    self.execute(start_resort)
+                pointer.assert_not_called()
+
+    def test_multirow_grid_rechecks_only_the_match_and_keeps_single_row_fast(self):
+        self.grid.values.update({30030: True, 30038: True, 30062: 1, 30063: 2})
+        other = self.node(self.grid, 50020, 'Q43', 8, 36)
+        with patch.object(result_cell.grid_provider, 'headers', return_value=[self.header, self.other_header]), \
+                patch.object(result_cell.grid_provider, 'column_cells', return_value=[self.cell]) as scan:
+            self.assertIs(self.find(), self.cell)
+            self.assertEqual(self.cell.reads.count(30005), 1)
+            self.grid.values[30062] = 2
+            scan.return_value = [self.cell, other]
+            self.assertIs(self.find(), self.cell)
+            self.assertEqual(scan.call_count, 2)
+            self.assertEqual(self.cell.reads.count(30005), 3)
+            self.assertEqual(other.reads.count(30005), 1)
+
     def test_replaced_cell_with_same_value_and_bounds_is_not_clicked(self):
         pointer = self.prepare_pointer()
         def recycle():

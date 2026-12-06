@@ -15,7 +15,7 @@ import sys
 import time
 
 from runtime_integrity import checked_path
-from provider_security import install as install_security_compatibility
+from provider_security import MAX_TREE_DEPTH, install as install_security_compatibility
 
 
 def load_bridge():
@@ -229,7 +229,7 @@ def observe(binding, uia, *, identities_only=False):
     queue = deque([(root, '0', '', 0)])
     while queue:
         element, path, parent, depth = queue.popleft()
-        if len(nodes) >= 2500 or depth > 32:
+        if len(nodes) >= 2500 or depth > MAX_TREE_DEPTH:
             raise SelectionError('incomplete_tree')
         # An embedded browser can have a different process from its native
         # host. Keep an opaque boundary instead of aborting every unrelated
@@ -362,7 +362,7 @@ def action(args, owner, *, learned=None, anchor=None):
                     result.update(options=[], options_status='unavailable')
             elif node['role'] == 'textfield':
                 from live_action import text_readback
-                result.update(text_readback(surface, uia, element))
+                result.update(text_readback(surface, uia, element, allow_text_pattern=True))
             return result
 
         # After the initial 0.4.0 label/region resolution, revalidate a stable
@@ -740,23 +740,32 @@ def _opener_record(routes, context):
     return None
 
 
-def _replay_recorded(plan, args, overrides, background):
+def _replay_recorded(plan, args, overrides, background, *, requirements=None):
     # Specialized steps may use individual action workers. Their window routing
     # must follow the same lifetime checks as a compiled Python workflow.
     from window_context import WindowRoutes, ContextError, effect_scopes
     steps = plan['steps']
     active = [tasks._step_number(plan,args.only)] if args.only is not None else range(1,len(steps)+1)
+    if requirements is None:
+        requirements = input_policy.profile([steps[n-1] for n in active], active)
     numbers = iter(active)
     scope_numbers = effect_scopes(steps, active)
     linked = any('window_context' in steps[n-1] for n in scope_numbers)
     main = routes = None
+    refusal = None
     held_windows = set()
 
     def invoke(step):
-        nonlocal main, routes
+        nonlocal main, routes, refusal
         number = next(numbers)
         try:
             if main is None:
+                # Validate all values first, then gate the entire selected sequence
+                # before an earlier UIA step can mutate a locked desktop.
+                if requirements['physical_input_required']:
+                    refusal = input_policy.interactive_desktop_blocked(requirements)
+                    if refusal:
+                        return refusal
                 main = pick_window(windows(args.exe), args.window, args.hwnd)
                 contexts = [steps[n-1]['window_context'] for n in scope_numbers if 'window_context' in steps[n-1]]
                 # Per-step workers run their result-menu under these parent-held
@@ -807,7 +816,8 @@ def _replay_recorded(plan, args, overrides, background):
     # Keep the workflow reservation in the parent across legacy per-step workers.
     # Validation, including missing variables, finishes before invoke acquires it.
     with ExitStack() as leases:
-        return tasks.replay(plan,args.exe,args.window,overrides,invoke,only=args.only)
+        report = tasks.replay(plan,args.exe,args.window,overrides,invoke,only=args.only)
+        return refusal or report
 
 
 def edit_recording(owner, storage, *, report_ready=False, section=None, tk_owner=None, copy_destination=None):
@@ -1100,7 +1110,7 @@ def run(args):
                         return dict(status='observed', input_dispatched=False, input_requirements=requirements)
                     if args.background_only:
                         return input_policy.blocked(requirements)
-                    report = _replay_recorded(single,args,tasks.parse_overrides(args.set),False)
+                    report = _replay_recorded(single,args,tasks.parse_overrides(args.set),False,requirements=requirements)
                     recovery.missing_double_target(report,single)
                     return dict(report, draft=True, tested_step=number, input_requirements=requirements)
             result = review_drafts.receipt(plan, 'observed' if args.command == 'show' else 'needs_review')
@@ -1139,7 +1149,7 @@ def run(args):
             plan = tasks.resolve_saved_intents(original)
             if requirements is None:
                 requirements = replay_input_requirements(original, args.only)
-            report = _replay_recorded(plan, args, overrides, background)
+            report = _replay_recorded(plan, args, overrides, background, requirements=requirements)
             if report.get('diagnostic') == 'instruction_requires_structure':
                 report['host_action'] = 'interpret_recorded_instructions'
             quick = dict(report, input_policy='background_only' if background else 'auto', input_requirements=requirements)
@@ -1158,6 +1168,12 @@ def run(args):
             return attach_recovery(quick, args.task, prepare=quick.get('input_dispatched') is False
                                    and not (quick.get('grounding_steps') or args.only or background))
         return quick
+    if args.command == 'row-launch' and not args.preview:
+        requirements = input_policy.profile([{'action': 'row-launch'}])
+        refusal = (input_policy.blocked(requirements) if args.background_only
+                   else input_policy.interactive_desktop_blocked(requirements))
+        if refusal:
+            return refusal
     if args.command == 'record' and args.hwnd is not None:
         rows = windows(args.exe, only_hwnd=args.hwnd)
     else:
@@ -1177,8 +1193,6 @@ def run(args):
     owner = bridge.Binding(binding)
     if args.command == 'row-launch':
         from row_intent import execute
-        if args.background_only and not args.preview:
-            return input_policy.blocked(input_policy.profile([{'action':'row-launch'}]))
         with ExitStack() as leases:
             if not args.preview:
                 leases.enter_context(coordination.window(owner, args.window))

@@ -11,10 +11,10 @@ import math
 import threading
 
 import win_bridge as win
+from provider_security import MAX_TREE_DEPTH
 
 
 _DESCENDANTS = 4
-_MAX_ANCESTORS = 32
 _MAX_CANDIDATES = 4096
 
 
@@ -156,14 +156,15 @@ def ancestry(uia, element, root, *, pid=None):
           'target_owner_mismatch')
     _need(not uia.secure(root), 'target_protected')
     chain, current = [], element
-    for _ in range(_MAX_ANCESTORS):
+    for depth in range(MAX_TREE_DEPTH + 1):
         _need(current is not None, 'target_outside_window')
         _need(uia.pid(current) == expected, 'target_owner_mismatch')
         _need(not uia.secure(current), 'target_protected')
         chain.append(current)
         if uia.same(current, root):
             return chain
-        current = _raw_parent(uia, current)
+        if depth < MAX_TREE_DEPTH:
+            current = _raw_parent(uia, current)
     raise win.BridgeError('target_ancestry_incomplete')
 
 

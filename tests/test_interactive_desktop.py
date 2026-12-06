@@ -87,6 +87,27 @@ class InteractiveDesktopTests(unittest.TestCase):
         self.assertEqual(result['diagnostic'], 'no_interactive_desktop')
         self.assertIs(result['input_dispatched'], False)
 
+    def test_direct_row_launch_checks_before_binding_but_preview_needs_no_input_desktop(self):
+        app = flow.app
+        command = ['row-launch', '--exe', 'Example.exe', '--window', 'Example', '--ordinal', '1']
+        with (patch.object(app.bridge, 'set_dpi_awareness'),
+              patch.object(policy, '_interactive_desktop', return_value=False) as check,
+              patch.object(app, 'windows') as windows, patch.object(app, 'pick_window'),
+              patch.object(app.bridge, 'Binding'), patch.object(app, 'task_directory'),
+              patch('row_intent.execute', return_value={'status': 'observed'}) as execute):
+            blocked = app.run(app.parser().parse_args(command))
+            self.assertEqual(blocked['diagnostic'], 'no_interactive_desktop')
+            self.assertEqual(blocked['blocked_steps'], [1])
+            self.assertIs(blocked['input_dispatched'], False)
+            strict = app.run(app.parser().parse_args(command + ['--background-only']))
+            self.assertEqual(strict['diagnostic'], 'background_requires_desktop_interaction')
+            windows.assert_not_called()
+            execute.assert_not_called()
+            result = app.run(app.parser().parse_args(command + ['--preview']))
+            self.assertEqual(result['status'], 'observed')
+            self.assertIs(execute.call_args.kwargs['preview'], True)
+            check.assert_called_once()
+
     def test_required_values_and_background_policy_precede_desktop_query(self):
         recipe = dict(schema=1, name='Example', exe='Example.exe', window='Example', steps=[
             dict(action='set-value', selector=dict(automation_id='Field', role='textfield'), parameter='Value'),

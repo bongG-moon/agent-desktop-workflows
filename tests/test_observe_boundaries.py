@@ -27,13 +27,15 @@ class ObserveBoundaries(unittest.TestCase):
         self.assertNotIn(els[1],[c.args[0] for c in uia.basic.call_args_list])
         self.assertNotIn(els[1],[c.args[0] for c in uia.children.call_args_list])
 
-    def test_nested_native_form_below_old_depth_limit_is_readable(self):
-        els,uia,binding=self.setup_tree(28)
-        nodes,_=app.observe(binding,uia,identities_only=True)
-        self.assertEqual(len(nodes),28)
+    def test_nested_native_form_is_readable_through_depth_128(self):
+        for count in (28, 34, 129):  # The window itself is at depth zero.
+            with self.subTest(count=count):
+                _, uia, binding = self.setup_tree(count)
+                nodes, _ = app.observe(binding, uia, identities_only=True)
+                self.assertEqual(len(nodes), count)
 
     def test_depth_is_still_bounded(self):
-        els,uia,binding=self.setup_tree(34)
+        _, uia, binding = self.setup_tree(130)
         with self.assertRaisesRegex(app.SelectionError,'incomplete_tree'):
             app.observe(binding,uia,identities_only=True)
 

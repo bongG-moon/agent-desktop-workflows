@@ -1,11 +1,42 @@
-"""Conservative combo readback for providers exposing duplicate editor peers.
+"""Scoped text and combo readback for Windows accessibility providers.
 
 This compatibility layer is shared by live execution and demonstration capture;
 the independently pinned Windows bridge is deliberately left unchanged.
 """
 from collections import deque
+from contextlib import closing
+import ctypes as C
 
 import win_bridge as win
+
+
+def text_pattern_value(element):
+    """Read a scoped edit via UIAutomationClient.h TextPattern, rejecting truncation."""
+    iid = win.GUID.parse('32eba289-3583-42c9-9c59-3b6d9a1e9b6a')
+    pointer, document, text = C.c_void_p(), C.c_void_p(), C.c_void_p()
+    out = C.POINTER(C.c_void_p)
+    element.call(14, (C.c_int32, C.POINTER(win.GUID), out), 10014, C.byref(iid), C.byref(pointer))
+    if not pointer.value:
+        return None
+    with closing(win._Com(pointer, element.uia)) as pattern:
+        pattern.call(7, (out,), C.byref(document))  # get_DocumentRange
+        if not document.value:
+            return None
+        with closing(win._Com(document, element.uia)) as text_range:
+            try:
+                text_range.call(12, (C.c_int32, out), 10001, C.byref(text))  # GetText
+                if not text.value:
+                    return None
+                size = win.oleaut32.SysStringLen(text)
+                if size > 10000:
+                    raise win.BridgeError('observed_value_too_large')
+                value = C.wstring_at(text, size)
+                if len(value.encode('utf8')) > 10000:
+                    raise win.BridgeError('observed_value_too_large')
+                return value
+            finally:
+                if text.value:
+                    win._sig(win.oleaut32, 'SysFreeString', None, C.c_void_p)(text)
 
 
 def value_observation(uia, element):

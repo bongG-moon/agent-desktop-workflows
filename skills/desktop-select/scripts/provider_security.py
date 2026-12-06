@@ -7,6 +7,8 @@ positively unprotected SysListView32 owner.
 import re
 
 
+# Depth is the number of edges from the selected window, including raw wrappers.
+MAX_TREE_DEPTH = 128
 _WINDOW = 50032
 _DIALOG_CLASS = '#32770'
 _INPUT_PATTERNS = (30033, 30040, 30043, 30149)  # RangeValue, Text, Value, TextEdit.
@@ -112,6 +114,16 @@ def install(win):
     base = win.UIA
 
     class DesktopSelectUIA(base):
+        def within(self, element, parent):
+            for depth in range(MAX_TREE_DEPTH + 1):
+                if element is None:
+                    return False
+                if self.same(element, parent):
+                    return True
+                if depth < MAX_TREE_DEPTH:
+                    element = self.parent(element)
+            return False
+
         def secure(self, element):
             return secure(win, self, element)
 
