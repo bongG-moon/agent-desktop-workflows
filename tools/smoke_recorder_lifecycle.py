@@ -27,7 +27,10 @@ def exercise(skill, work, repeats):
     exe = compile_fixture(work)
     title = 'Desktop Select recorder lifecycle fixture'
     fixture = Fixture(exe, title)
-    runs = []
+    runs, cleanup_errors = [], []
+    def cleanup_error(event):
+        cleanup_errors.append(repr(event.exc_value))
+
     try:
         app.bridge.set_dpi_awareness()
         rows = app.windows(exe.name, only_hwnd=fixture.ready['hwnd'])
@@ -84,8 +87,10 @@ def exercise(skill, work, repeats):
             name = f'Lifecycle fixture {index}'
             initial_name, during_name, final_name = f'새 업무 {index}', f'업무 시연 {index}', f'검토한 업무 {index}'
             with (patch.object(tk, 'Tk', create_root), patch.object(recorder_targets, 'inventory', return_value=rows),
-                  patch.object(app, 'task_directory', return_value=work/'tasks'), redirect_stdout(StringIO()) as output):
+                  patch.object(app, 'task_directory', return_value=work/'tasks'),
+                  patch.object(sys, 'unraisablehook', cleanup_error), redirect_stdout(StringIO()) as output):
                 receipt = app.record_application(None if manual else title, name)
+            assert not cleanup_errors, cleanup_errors
             assert errors == [], errors
             assert len(interpreters) == 1, interpreters
             assert actions == steps and receipt['status'] == 'recorded', (actions, receipt)

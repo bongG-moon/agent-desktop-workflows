@@ -3739,6 +3739,8 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         for timer in (poll_timer, point_timer, focus_timer):
             if timer:
                 root.after_cancel(timer)
-        tick = None  # Release the self-scheduling callback on the Tk thread.
+        # Both the timer and the menu -> edit -> refresh -> menu cycle hold
+        # Tk variables. Release them here before another capture thread runs.
+        tick = update_step_menu = None
         if session is not None and not session.ended:
             session.cancel()
