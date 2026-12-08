@@ -297,6 +297,20 @@ def near_region(nodes, anchor):
     raise SelectionError('demonstrated_region_unavailable')
 
 
+def note_missing_field(error, surface, role, match='query'):
+    """Describe the failed lookup without exposing other windows or assigning blame."""
+    if getattr(error, 'code', None) != 'target_missing' or role not in ('textfield', 'combobox'):
+        return
+    if not hasattr(error, 'target_lookup'):
+        error.target_lookup = dict(match=match, role=role, reason='no_eligible_match')
+    try:
+        foreground = bridge.foreground()
+    except (OSError, AttributeError, bridge.BridgeError):
+        return
+    if foreground:
+        error.target_lookup['target_is_foreground'] = foreground == surface.hwnd
+
+
 def action(args, owner, *, learned=None, anchor=None):
     background = getattr(args, 'background_only', False)
     mutate = args.command in {'select', 'fill', 'open'}
@@ -344,7 +358,11 @@ def action(args, owner, *, learned=None, anchor=None):
                     tasks.check_display(learned, uia.semantic_label(available[index], available[0]))
                 return index, evidence
             return resolve(tree, args.target, role=role, within=args.within)
-        i, evidence = locate(nodes, elements)
+        try:
+            i, evidence = locate(nodes, elements)
+        except (SelectionError, tasks.TaskError) as error:
+            note_missing_field(error, surface, role, learned['match'] if learned else 'query')
+            raise
         element, node = elements[i], nodes[i]
         detail = describe(node, grouped[i] if grouped is not None else [], labels.get(i, {}))
         if args.command == 'inspect':
@@ -1471,6 +1489,8 @@ def worker(args):
                   'input_dispatched': dispatched}
         if result['diagnostic'] == 'unknown_parameter' and hasattr(error, 'required_parameters'):
             result['required_parameters'] = error.required_parameters
+        if hasattr(error, 'target_lookup'):
+            result['target_lookup'] = error.target_lookup
     if result.get('status') in ('recorded', 'needs_grounding'):
         from recording_followup import followup
         result = followup(result)

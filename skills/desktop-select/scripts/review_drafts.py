@@ -231,6 +231,7 @@ def validate(doc):
             ancestors = step['target'].get('locator', {}).get('ancestors', [])
             require(isinstance(ancestors, list) and all(isinstance(node, dict) for node in ancestors))
         require(isinstance(step.get('recognition', {}), dict))
+        tasks.validate_recorded_press(step)
         if 'row_cue' in step:
             from row_vision import validate_cue
             require(step['action'] == 'manual' and tasks.is_recoverable(step)

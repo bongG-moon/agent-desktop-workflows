@@ -28,6 +28,12 @@ def _text(value):
     return value.strip().casefold() if isinstance(value, str) else ''
 
 
+def _label_text(value):
+    # UIA captions can wrap when a form is resized. Match check_display's
+    # whitespace rules for labels only, never for control names or IDs.
+    return ' '.join(_text(value).split())
+
+
 def _role(value):
     return {'edit': 'textfield', 'text': 'statictext', 'pane': 'group'}.get(_text(value), _text(value))
 
@@ -121,12 +127,12 @@ def _label(nodes, children, index):
         if len(peers) != 1 or _protected(node):
             return None
         child = nodes[peers[0]]
-        if node.get('name') and _text(node['name']) != _text(child.get('name')):
+        if node.get('name') and _label_text(node['name']) != _label_text(child.get('name')):
             return None
         node = child
     if (_role(node.get('role')) == 'statictext' and not _protected(node)
             and node.get('offscreen') is False and _text(node.get('name'))):
-        return _text(node['name']), _rectangle(node)
+        return _label_text(node['name']), _rectangle(node)
     return None
 
 
@@ -179,7 +185,7 @@ def field_labels(nodes):
             continue
         if _text(label):
             result[i] = {'semantic_label': label, 'label_source': source}
-            same_label[node.get('parent_path'), _text(label)].append(i)
+            same_label[node.get('parent_path'), _label_text(label)].append(i)
     for duplicates in same_label.values():
         if len(duplicates) > 1:
             for i in duplicates:
@@ -193,7 +199,8 @@ def resolve(nodes, query, *, role=None, within=None):
     if not wanted:
         raise SelectionError('empty_target')
     children, parents = _tree(nodes)
-    geometry = _geometry(nodes, children, wanted)
+    wanted_label = _label_text(wanted)
+    geometry = _geometry(nodes, children, wanted_label)
     matches = {}
     aliases = _text(within)
     scope_ids = set()
@@ -215,7 +222,7 @@ def resolve(nodes, query, *, role=None, within=None):
         elif (role or kind not in _PASSIVE) and wanted == _text(node.get('name')):
             matches[i] = 'name'
         elif node.get('label_source') == 'labeled_by':
-            if wanted == _text(node.get('semantic_label')):
+            if wanted_label == _label_text(node.get('semantic_label')):
                 matches[i] = 'labeled_by'
         elif i in geometry and node.get('label_source') != 'invalid_labeled_by':
             matches[i] = 'sibling_geometry'

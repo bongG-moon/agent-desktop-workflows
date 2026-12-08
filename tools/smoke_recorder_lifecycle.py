@@ -34,7 +34,10 @@ def exercise(skill, work, repeats):
         assert len(rows) == 1 and rows[0]['pid'] == fixture.proc.pid
         for index in range(repeats + 1):
             manual = index < repeats
-            steps = (['이 창에서 녹화'] if manual else []) + ['시작', '마치고 검토', '초안 저장']
+            steps = (['이 창에서 녹화'] if manual else []) + ['시작']
+            if not manual or index == 0:
+                steps += ['일시정지', '녹화 재개'] * 2
+            steps += ['마치고 검토', '초안 저장']
             actions, errors, interpreters = [], [], []
             def create_root():
                 root = factory()
@@ -52,6 +55,9 @@ def exercise(skill, work, repeats):
                         button = next((w for w in widgets if isinstance(w, ttk.Button)
                                        and w.cget('text') == action and w.winfo_viewable()), None)
                         if button is not None:
+                            if action == '녹화 재개':
+                                tree = next(w for w in widgets if w.winfo_name() == 'steps')
+                                assert not tree.get_children(), 'empty pause created a synthetic step'
                             if action == '이 창에서 녹화':
                                 tree = next(w for w in widgets if isinstance(w, ttk.Treeview))
                                 item, = tree.get_children()

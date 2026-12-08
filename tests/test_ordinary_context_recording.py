@@ -64,6 +64,8 @@ class OrdinaryContext(unittest.TestCase):
     def test_ordinary_right_click_hover_submenu_and_leaf_save_one_step(self):
         worker = self.setup_worker()
         route = worker.menu_gesture
+        worker.recent_click = dict(step_id=route.step_id, observation=None)
+        worker._remember_double_target(self.event)
         route.sample(worker.binding, worker.uia, [self.root], self.root.center, self.hit)
         # A repeated hover after the child appears keeps the first opener evidence.
         items = [self.root, self.leaf]
@@ -82,6 +84,11 @@ class OrdinaryContext(unittest.TestCase):
             worker.capture_action(down, None)
         task = cli.tasks.from_recording('Export', 'Sample.exe', 'Example', worker.model.snapshot())
         self.assertEqual([s['action'] for s in task['steps']], ['result-menu'])
+        self.assertEqual(cli.tasks.recorded_position_text(task['steps'][0]), '화면 (100, 200)  /  영역 기준 (25.00%, 40.00%)')
+        self.assertEqual(task['steps'][0]['recorded_gesture'], 'right-click')
+        import recorded_plan
+        recipe = recorded_plan.compile_plan(task)['envelope']['recipe']
+        self.assertNotIn('recorded_screen_point', recipe['steps'][0])
         context = task['steps'][0]['context']
         self.assertEqual(context, {'trigger': None, 'ready': None, 'output': None,
                                    'menu': dict(self.anchor, path=['Export to excel', 'Active sheet'])})

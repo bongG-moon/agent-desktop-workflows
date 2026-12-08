@@ -42,6 +42,128 @@ def choose_mode(get, mode):
 
 
 class DraftSaveUITests(unittest.TestCase):
+    def test_preview_only_when_requested_and_only_for_selected_window(self):
+        child_scope = dict(title='Detail', exe='Fixture.exe', mode='existing')
+        rows = [row('a', ''), row('b', '')]
+        rows[1]['step'].update(_capture_window=child_scope, recorded_screen_point=[100, 200],
+                               recorded_window_point=dict(x=51, y=70, width=300, height=450))
+        locate = Mock()
+        def inspect(root, get):
+            select_step(root, get, 'a')
+            self.assertTrue(get('좌표 확인').instate(['disabled']))
+            select_step(root, get, 'b')
+            locate.assert_not_called()
+            factory.assert_not_called()
+            get('좌표 확인').invoke()
+            locate.assert_called_once_with(child_scope)
+            owner, step, _ = factory.return_value.show.call_args.args
+            self.assertIs(owner, locate.return_value)
+            self.assertEqual(step['id'], 'b')
+            select_step(root, get, 'a')
+            factory.return_value.close.assert_called()
+            get('취소').invoke()
+        with patch('position_preview.Preview') as factory:
+            self.review(rows, inspect, None, None, locate_window=locate)
+
+    @staticmethod
+    def segment(*steps):
+        take = Mock(started=False, ended=False)
+        take.notes.snapshot.return_value = list(steps)
+        take.notes.state, take.notes.limit = 'recording', False
+        take.start.side_effect = lambda: setattr(take, 'started', True)
+        take.finish.return_value = dict(steps=list(steps))
+        return take
+
+    def test_pause_delete_edit_resume_twice_and_save_in_order(self):
+        first = dict(row('a', '')['step'], recorded_screen_point=[-110, 210])
+        one = self.segment(first, row('b', '')['step'])
+        two = self.segment(row('c', '')['step'])
+        three = self.segment(row('d', '')['step'])
+        task = Mock(return_value=dict(status='saved'))
+
+        def record(root, get):
+            get('시작').invoke()
+            get('일시정지').invoke()
+            one.finish.assert_called_once_with(report_empty=False)
+            select_step(root, get, 'b')
+            self.assertEqual(get('step_position').cget('text'), '기록된 좌표 없음')
+            get('선택 단계 삭제').invoke()
+            select_step(root, get, 'a')
+            self.assertIn('화면 (-110, 210)', get('step_position').cget('text'))
+            get('instruction').delete(0, 'end')
+            get('instruction').insert(0, 'Mode를 W로 설정해줘')
+            capture.CaptureSession.return_value = two
+            get('녹화 재개').invoke()
+            self.assertEqual(two.notes.max_steps, capture.learned_tasks.MAX_STEPS - 1)
+            self.assertFalse(get('instruction').master.winfo_manager())
+            get('일시정지').invoke()
+            root.update()
+            self.assertEqual(get('steps').get_children(), ('a', 'c'))
+            self.assertEqual(get('instruction').get(), 'Mode를 W로 설정해줘')
+            capture.CaptureSession.return_value = three
+            get('녹화 재개').invoke()
+            get('마치고 검토').invoke()
+            root.update()
+            self.assertFalse(get('녹화 재개').winfo_manager())
+            get('저장').invoke()
+
+        self.review(None, record, task, None, owner=Mock(hwnd=None), take=one)
+        saved = task.call_args.args[0]
+        self.assertEqual([s['id'] for s in saved], ['a', 'c', 'd'])
+        self.assertEqual(saved[0]['instruction']['value'], 'W')
+        self.assertEqual(saved[0]['recorded_screen_point'], [-110, 210])
+        for take in (one, two, three):
+            take.start.assert_called_once()
+            take.finish.assert_called_once()
+
+    def test_empty_pause_and_failed_resume_keep_the_review_editable(self):
+        empty, failed, next_take = self.segment(), self.segment(), self.segment(row('a', '')['step'])
+        failed.start.side_effect = capture.bridge.BridgeError('window_changed')
+
+        def record(root, get):
+            get('시작').invoke()
+            get('일시정지').invoke()
+            empty.finish.assert_called_once_with(report_empty=False)
+            self.assertEqual(get('steps').get_children(), ())
+            capture.CaptureSession.return_value = next_take
+            get('녹화 재개').invoke()
+            get('일시정지').invoke()
+            select_step(root, get, 'a')
+            get('instruction').delete(0, 'end')
+            get('instruction').insert(0, 'Mode를 W로 설정해줘')
+            capture.CaptureSession.return_value = failed
+            get('녹화 재개').invoke()
+            failed.cancel.assert_called_once()
+            self.assertEqual(get('steps').get_children(), ('a',))
+            self.assertTrue(get('녹화 재개').winfo_manager())
+            get('저장').invoke()
+
+        report = self.review(None, record, None, None, owner=Mock(hwnd=None), take=empty)
+        self.assertEqual(report['steps'][0]['instruction']['value'], 'W')
+
+    def test_number_only_generated_captions_without_changing_draft_instructions(self):
+        import recorder_home
+        import review_drafts
+        rows = [dict(step=capture.manual('drag_needs_review', key),
+                     form=dict(text=text, alias='', mode=None, argument=''))
+                for key, text in [('a', ''), ('b', '내용 확인'), ('c', '')]]
+        expected = ['드래그 #1 — 대상 미인식', '내용 확인', '드래그 #2 — 대상 미인식']
+        self.assertEqual(recorder_home.step_preview(dict(kind=review_drafts.KIND, rows=rows)), expected)
+
+        def edit(root, get):
+            tree = get('steps')
+            self.assertEqual([tree.item(k, 'values')[-2] for k in tree.get_children()], expected)
+            select_step(root, get, 'a')
+            self.assertEqual(get('instruction').get(), '')
+            get('선택 단계 삭제').invoke()
+            select_step(root, get, 'c')
+            self.assertEqual(tree.item('c', 'values')[-2], expected[0])
+            get('초안 저장').invoke()
+
+        draft = Mock(return_value=dict(status='draft'))
+        self.review(rows, edit, None, draft)
+        self.assertEqual([r['form']['text'] for r in draft.call_args.args[0]], ['내용 확인', ''])
+
     def test_new_recording_name_can_change_between_start_and_final_save(self):
         from review_drafts import ReviewStorage
         import learned_tasks as tasks

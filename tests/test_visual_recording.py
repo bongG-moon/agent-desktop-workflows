@@ -70,6 +70,68 @@ class VisualRecordingTests(TestCase):
         self.assertEqual((saved['action'],saved['label'],saved['visual'],saved['window_context']),
                          ('visual-click',sentence,self.proof,scope))
 
+    def test_button_records_mouse_down_not_release_without_extra_image_or_lookup(self):
+        button = dict(enabled=True, secure=False, role='button', name='View',
+                      locator=dict(role='button', automation_id='view'), available_actions=['Click'])
+        down = dict(self.event, x=-120)
+        with (mock.patch.object(self.worker, 'observe_down', return_value=dict(self.observed, node=button)),
+              mock.patch.object(capture.recorder.time, 'sleep')):
+            self.worker.handle(down)
+            self.worker.handle(dict(down, kind='up', inside=True, x=-118))
+        raw, = self.notes.snapshot()
+        self.assertEqual(tasks.recorded_position_text(raw), '화면 (-120, 116)')
+        self.assertEqual(tasks.recorded_step(raw)['target'], 'view')
+        self.worker.uia.from_point.assert_not_called()
+        self.worker.visual_tracker.before.assert_not_called()
+
+    def test_scoped_hook_pins_outer_window_geometry_only_on_mouse_down(self):
+        pump = capture._RowHookPump(self.binding, None, queue.Queue(), queue.Queue())
+        pump.row_tracker = mock.Mock()
+        pump._user = mock.Mock()
+        def bounds(hwnd, rect):
+            self.assertEqual(hwnd, self.binding.hwnd)
+            box = rect._obj
+            box.left, box.top, box.right, box.bottom = -350, -30, 350, 360
+            return True
+        read = mock.Mock(side_effect=bounds)
+        with mock.patch.object(capture.bridge, '_sig', return_value=read, create=True):
+            pump._emit(dict(self.event, x=-180))
+            pump._emit(dict(self.event, kind='up'))
+            pump._emit(dict(self.event, scope_proven=False))
+            pump._emit(dict(self.event, window=999))
+        self.assertEqual(read.call_count, 1)
+        down = pump.events.get_nowait()
+        self.assertEqual(tasks.recorded_window_point(down), dict(x=170, y=146, width=700, height=390))
+        for _ in range(3):
+            self.assertIsNone(tasks.recorded_window_point(pump.events.get_nowait()))
+
+    def test_unidentified_scoped_drag_keeps_start_and_does_not_change_the_click_before_it(self):
+        point = dict(x=8, y=16, width=420, height=300)
+        down = dict(self.event, recorded_window_point=point)
+        with (mock.patch.object(self.worker, 'observe_down', return_value=self.observed),
+              mock.patch.object(capture.recorder.time, 'sleep')):
+            self.worker.handle(down)
+            self.worker.handle(dict(down, kind='up', inside=True))
+            drag = dict(down, token=43, at=3.0)
+            self.worker.handle(drag)
+            self.worker.handle(dict(drag, kind='up', inside=True, x=300, y=250))
+        first, second = self.notes.snapshot()
+        self.assertEqual((tasks.recorded_gesture(first), tasks.recorded_gesture(second)), ('click', 'drag'))
+        self.assertEqual(second['recorded_screen_point'], [208, 116])
+        self.assertEqual(tasks.recorded_window_point(second), point)
+        self.assertEqual(tasks.recorded_gesture(tasks.recorded_step(second)), 'drag')
+
+    def test_click_without_a_confirmed_accessibility_peer_keeps_only_its_gesture(self):
+        with (mock.patch.object(self.worker, 'observe_down', return_value=None),
+              mock.patch.object(capture.recorder.time, 'sleep')):
+            self.worker.handle(dict(self.event, recorded_window_point=dict(x=1, y=2, width=100, height=100)))
+            self.worker.handle(dict(self.event, kind='up', inside=True))
+        step, = self.notes.snapshot()
+        self.assertEqual(tasks.recorded_gesture(step), 'click')
+        self.assertEqual(tasks.recorded_position_text(step), '')
+        self.assertIsNone(tasks.recorded_window_point(step))
+        self.assertEqual(tasks.recorded_gesture(tasks.recorded_step(step)), 'click')
+
     def test_named_buttons_protected_fields_and_foreign_popups_never_take_visual_fallback(self):
         button = dict(enabled=True, secure=False, role='button', locator=dict(role='button',name='Go'),
                       available_actions=['Click'])
@@ -105,6 +167,8 @@ class VisualRecordingTests(TestCase):
             self.worker.handle(dict(self.event,token=43,previous_token=42,double=True,at=2.08))
             self.worker.handle(dict(up,token=43,at=2.1))
         bound, = self.notes.snapshot()
+        self.assertEqual(bound['recorded_gesture'], 'double-click')
+        self.assertEqual(bound['recorded_screen_point'], [208, 116])
         self.assertEqual((bound['id'],bound['action'],bound['visual']), (original['id'],'visual-click',first))
 
     def test_second_press_drag_does_not_create_double_click(self):

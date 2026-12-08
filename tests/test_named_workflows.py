@@ -176,6 +176,38 @@ class NamedWorkflowTests(unittest.TestCase):
         self.assertEqual([c[2] for c in calls], ['VALUE_A', '00123 한글', None])
         self.assertEqual(flow.app.bridge.UIA.call_count, 1)
 
+    def test_background_field_rechecks_identity_without_focus_or_another_dispatch(self):
+        field = Node(self.uia, 'txtItem', 50004, parent=self.group)
+        selector = dict(automation_id='txtItem', role='textfield', ancestors=[dict(role='group', name='Conditions')])
+        recipe = dict(self.recipe, steps=[dict(action='set-value', selector=selector, value='AB123')])
+        calls = []
+        def execute(binding, uia, element, node, action, value, *, still_valid, just_resolved):
+            still_valid()
+            calls.append((element, action, value))
+            return dict(status='verified', input_dispatched=True)
+        original = lookup.find_all
+        def search(uia, root, **kwargs):
+            return [] if kwargs.get('roles') else original(uia, root, **kwargs)
+        with (patch.object(flow.live, 'execute', side_effect=execute),
+              patch.object(flow.input_policy, 'configure_uia'),
+              patch.object(win.user32, 'IsIconic', return_value=False),
+              patch.object(win, 'foreground', return_value=99) as foreground,
+              patch.object(flow.app, 'observe', side_effect=AssertionError('no window inventory')),
+              patch.object(self.uia, 'actions', return_value=['SetValue']),
+              patch.object(lookup, 'find_all', side_effect=search)):
+            report = flow.run(recipe, background_only=True)
+            self.assertEqual(report['status'], 'verified', report)
+            foreground.assert_not_called()
+            self.group.values[30005] = 'Other'
+            report = flow.run(recipe)
+            self.assertEqual(report['diagnostic'], 'target_missing')
+            self.assertIs(report['input_dispatched'], False)
+            self.assertEqual(report['target_lookup'], dict(match='automation_id', role='textfield',
+                             reason='ancestor_mismatch', target_is_foreground=False))
+            foreground.assert_called_once()
+        self.assertEqual(calls, [(field, 'fill', 'AB123')])
+        flow.app.visibility.restore_for_action.assert_not_called()
+
     def test_duplicate_or_missing_first_target_blocks_before_input(self):
         for duplicate in (False, True):
             with self.subTest(duplicate=duplicate), patch.object(flow.live, 'execute') as execute:

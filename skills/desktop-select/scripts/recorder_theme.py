@@ -1,5 +1,33 @@
 """Small, native Tk theme shared by the recording and review windows."""
 from __future__ import annotations
+from itertools import count
+
+
+_GESTURE_NAMES = {'click': '클릭', 'double-click': '더블클릭', 'right-click': '우클릭', 'drag': '드래그'}
+
+
+def step_captions():
+    """Number generated placeholders in display order, never in executable instructions."""
+    from learned_tasks import recorded_gesture
+
+    numbers = count(1)
+
+    def caption(step, text):
+        source = step.get('saved', step)
+        if source['action'] != 'manual':
+            return text or step.get('label') or step.get('target') or step['action']
+        if text and text != '녹화한 항목 더블클릭':
+            return text
+        gesture = recorded_gesture(step)
+        if text and gesture != 'double-click':
+            return text
+        number = next(numbers)
+        if gesture in _GESTURE_NAMES:
+            return f'{_GESTURE_NAMES[gesture]} #{number} — 대상 미인식'
+        label = source.get('label') or '직접 확인할 단계'
+        return f'{label} #{number}'
+
+    return caption
 
 
 def configure(root):
@@ -84,6 +112,8 @@ def configure(root):
               background=[('disabled', surface), ('active', '#FFF0F1'), ('!disabled', surface)])
     style.configure('Quiet.TMenubutton', background=surface, foreground=muted, borderwidth=0)
     style.configure('Add.TMenubutton', background=tint, foreground=accent_pressed, bordercolor=tint)
+    style.configure('Add.TButton', background=tint, foreground=accent_pressed, bordercolor=tint,
+                    lightcolor=tint, darkcolor=tint, padding=(px(10), px(4)))
     style.map('Add.TMenubutton', background=[('pressed', '#CAD9F7'), ('active', '#D8E4FB')])
     style.configure('Primary.TButton', background=accent, foreground=surface,
                     padding=(px(17), px(8)), bordercolor=accent,

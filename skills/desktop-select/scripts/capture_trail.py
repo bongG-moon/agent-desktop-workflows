@@ -110,6 +110,7 @@ class CaptureTrail:
         self._last_candidate = None
         self._next_attempt = 0.
         self._resume = []
+        self._resume_active = None
 
     @property
     def binding(self):
@@ -153,13 +154,19 @@ class CaptureTrail:
                     self._attach(*found, key, scope)
             except (bridge.BridgeError, OSError, ValueError):
                 continue
-        self.active = self.primary
+        self.active = self.connected.get(self._resume_active, self.primary)
 
-    def successor(self):
-        """Resume previously linked scopes after teaching a row or menu in the editor."""
+    def successor(self, reviewed=()):
+        """Reconnect only the same, still-live windows after an editing break."""
         following = CaptureTrail(self.initial_binding,self.initial_title,self.session_type)
-        following._resume = [(part.binding, scope) for part, scope in self.parts
-                             if scope and part.notes.state != 'closed']
+        following._resume_active = self.binding.hwnd, self.binding.pid
+        # Re-recording the opener can replace its ID and copy the dependent
+        # scopes. Follow the retained child steps, never just a window title.
+        scopes = {step['id']: step['_capture_window'] for step in reviewed if step.get('_capture_window')}
+        for part, scope in self.parts:
+            if scope and part.notes.state != 'closed':
+                updated = next((scopes[key] for key in part.notes.steps if key in scopes), scope)
+                following._resume.append((part.binding, updated))
         return following
 
     def _ordered(self):

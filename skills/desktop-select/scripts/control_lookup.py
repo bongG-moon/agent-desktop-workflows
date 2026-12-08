@@ -326,10 +326,19 @@ def resolve(binding, uia, selector, root=None, *, distinguish=None):
         identity = {key: selector[key], 'role': selector['role']}
         if _matches(root, identity):
             candidates.insert(0, root)
+        # Some providers return an empty compound FindAll even though the
+        # same AutomationId is exposed. One narrower predicate, same root.
+        by_id = not candidates and key == 'automation_id' and selector['role'] in ('textfield', 'combobox')
+        if by_id:
+            candidates = find_all(uia, root, automation_id=selector[key])
+        matched_role = 0
         for element in candidates:
             chain = ancestry(uia, element, window, pid=binding.pid)
+            if by_id and win.ROLES.get(element.property(30003)) != selector['role']:
+                continue
             if not _matches(element, identity):
                 raise win.BridgeError('target_changed')
+            matched_role += 1
             remaining = iter(chain[1:])
             if all(any(_matches(ancestor, expected) for ancestor in remaining) for expected in parents):
                 chosen.append(element)
@@ -337,7 +346,13 @@ def resolve(binding, uia, selector, root=None, *, distinguish=None):
             matching = [element for element in chosen if distinguish(element)]
             _need(len(matching) == 1, 'target_ambiguous')
             chosen = matching
-        _need(len(chosen) == 1, 'target_ambiguous' if chosen else 'target_missing')
+        if not chosen:
+            error = win.BridgeError('target_missing')
+            error.target_lookup = dict(match=key, role=selector['role'],
+                                       reason='ancestor_mismatch' if matched_role else
+                                       'role_mismatch' if candidates else 'no_eligible_match')
+            raise error
+        _need(len(chosen) == 1, 'target_ambiguous')
         binding.check()
         returned = chosen[0]
         return returned

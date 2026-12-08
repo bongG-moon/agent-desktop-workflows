@@ -393,8 +393,10 @@ class PopupReadCaptureTests(unittest.TestCase):
         step = tasks.recorded_step(notes.snapshot()[0])
         wanted = dict(x=13, y=51, width=220, height=80)
         self.assertEqual((step['result_surface'], step['result_point']), (surface, wanted))
+        self.assertEqual(tasks.recorded_position_text(step), '화면 (208, 116)  /  표 기준 (13, 51)')
         tasks._validate_step(step, set())
         new = tasks.instructed_step(step, tasks.compile_instruction(step, '나중에 열기'))
+        self.assertEqual(tasks.recorded_position_text(new), tasks.recorded_position_text(step))
         self.assertEqual(tasks.compile_instruction(new, '조회 결과 행 더블클릭')['result_point'], wanted)
 
     def test_field_drag_keeps_the_same_readable_field_only(self):
@@ -412,6 +414,8 @@ class PopupReadCaptureTests(unittest.TestCase):
         up = dict(fixture.event, kind='up', inside=True, x=265)
         self.assertTrue(worker._capture_field_drag(fixture.event, observed, up))
         raw, = fixture.notes.snapshot()
+        self.assertEqual(tasks.recorded_position_text(raw), '화면 (208, 116)')
+        self.assertEqual(raw['recorded_gesture'], 'drag')
         self.assertEqual(tasks.compile_instruction(raw, 'Comment 내용 추출')['selector']['automation_id'], 'txtComment')
         self.assertFalse(worker._capture_field_drag(fixture.event, observed, dict(up, x=550)))
         worker.uia.from_point.return_value = Mock()

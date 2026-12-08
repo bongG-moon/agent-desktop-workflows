@@ -1683,7 +1683,11 @@ def run(recipe, overrides=None, *, read_only=False, hwnd=None, allow_recorded_se
                         anchor_proof = lookup.bind_anchored(surface, uia, selector, root=root)
                         element, stable, resolution = anchor_proof.element, None, None
                     elif not observation:
-                        element, stable, resolution = resolve_step(control, client, root, selector)
+                        try:
+                            element, stable, resolution = resolve_step(control, client, root, selector)
+                        except (app.SelectionError, app.bridge.BridgeError) as error:
+                            app.note_missing_field(error, surface, selector['role'])
+                            raise
                     if step.get('grounding_text'):
                         need('Click' in uia.actions(element), 'workflow_pattern_unavailable')
                     need('command_name' not in step or element.property(30005) == step['command_name'],
@@ -1880,6 +1884,8 @@ def run(recipe, overrides=None, *, read_only=False, hwnd=None, allow_recorded_se
                        input_dispatched=None if dispatching else False, diagnostic=diagnostic)
         if getattr(error, 'input_guard', None):
             failure['input_guard'] = report['input_guard'] = error.input_guard
+        if getattr(error, 'target_lookup', None):
+            report['target_lookup'] = error.target_lookup
         if number:
             report['stopped_at'] = number
         if number and (not report['steps'] or report['steps'][-1]['number'] != number):

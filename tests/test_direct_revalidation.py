@@ -101,6 +101,16 @@ class DirectRevalidationTests(unittest.TestCase):
         control_lookup.resolve.assert_not_called()
         self.assertFalse(self.sent)
 
+    def test_missing_field_reports_only_foreground_relation_without_reactivation(self):
+        with (patch.object(app.bridge, 'foreground', return_value=456),
+              self.assertRaisesRegex(app.SelectionError, 'target_missing') as failure):
+            self.action('fill', 'Item ID')
+        self.assertEqual(failure.exception.target_lookup, dict(match='query', role='textfield',
+                         reason='no_eligible_match', target_is_foreground=False))
+        app.visibility.restore_for_action.assert_not_called()
+        app.observe.assert_called_once()
+        self.assertFalse(self.sent)
+
     def test_same_id_replacement_or_changed_window_cannot_receive_input(self):
         control_lookup.resolve.side_effect = lambda *a, **kw: Mock()
         with self.assertRaisesRegex(app.SelectionError, 'target_changed'):

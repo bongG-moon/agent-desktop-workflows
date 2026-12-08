@@ -199,6 +199,42 @@ class WindowRecordingTests(TestCase):
         with self.assertRaisesRegex(ValueError, '연 동작'):
             teach.finalize_contexts(raw[2:])
 
+    def test_resume_reconnects_active_window_only_if_lifetime_still_matches(self):
+        self.separate.created = 17
+        self.assertTrue(self.session.connect((3, 300)))
+        self.session.finish(report_empty=False)
+        resumed = self.session.successor()
+        resumed.start()
+        self.addCleanup(resumed.cancel)
+        self.assertIs(resumed.binding, self.separate)
+        clicked(resumed.active, 'next', 2.1)
+        self.assertEqual(resumed.snapshot()[0]['_capture_window']['mode'], 'existing')
+        resumed.finish()
+        replacement = self.pool[3,300] = Binding(3, 300, self.separate.title)
+        replacement.created = 18
+        again = resumed.successor()
+        again.start()
+        self.addCleanup(again.cancel)
+        self.assertIs(again.binding, self.parent)
+        self.assertNotIn((3, 300), again.connected)
+
+    def test_resume_uses_corrected_opener_when_paused_editor_replaces_a_range(self):
+        self.child.created = 17
+        clicked(self.session.primary, 'old', 1.1)
+        self.keys.add((2, 200))
+        self.foreground, self.now = (2, 200), 2.
+        self.session.poll()
+        clicked(self.session.active, 'child', 2.1)
+        steps = self.session.finish()['steps']
+        steps[0]['id'] = 'replacement'
+        steps[1]['_capture_window'] = dict(steps[1]['_capture_window'], after_id='replacement')
+        resumed = self.session.successor(steps)
+        resumed.start()
+        self.addCleanup(resumed.cancel)
+        clicked(resumed.active, 'read-next', 3.)
+        recorded = teach.finalize_contexts(steps + resumed.finish()['steps'])
+        self.assertEqual([step['window_context']['after_step'] for step in recorded[1:]], [1, 1])
+
     def test_preexisting_requires_explicit_link_and_keeps_independent_scope(self):
         self.foreground = (3,300)
         clicked(self.session.primary,'launch',1.5)

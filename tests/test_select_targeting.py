@@ -26,6 +26,18 @@ def form():
 
 
 class TargetingTests(unittest.TestCase):
+    def test_wrapped_and_nonbreaking_label_spacing_never_relaxes_names_or_ids(self):
+        nodes = form()
+        nodes[3]['name'] = 'Lot ID'
+        nodes[4]['name'] = 'Lot\r\nID'
+        self.assertEqual((5, 'sibling_geometry'), targeting.resolve(nodes, 'LOT ID', role='combobox'))
+        nodes[7].update(label_source='labeled_by', semantic_label='LOT\u00a0ID')
+        with self.assertRaisesRegex(targeting.SelectionError, 'target_ambiguous'):
+            targeting.resolve(nodes, 'LOT ID', role='combobox')
+        self.assertEqual(targeting.field_labels(nodes), {})
+        with self.assertRaisesRegex(targeting.SelectionError, 'target_missing'):
+            targeting.resolve([node('0', 'textfield', identifier='Lot  ID', name='LOT\nID')], 'LOT ID')
+
     def test_wrapped_label_offscreen_with_real_bounds_and_dense_form(self):
         nodes = form()
         self.assertEqual((5, 'sibling_geometry'), targeting.resolve(nodes, 'MODE', role='combobox'))

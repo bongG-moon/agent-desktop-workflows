@@ -16,6 +16,7 @@ FILES = {name: SKILL / name for name in ('SKILL.md', 'Start.cmd', 'assets/record
                                          'references/rows-and-windows.md', 'scripts/desktop_select.py',
                                          'scripts/live_action.py', 'scripts/key_chords.py', 'scripts/targeting.py',
                                          'scripts/teach_capture.py', 'scripts/recorder_theme.py', 'scripts/recorder_menu.py',
+                                         'scripts/position_preview.py',
                                          'scripts/learned_tasks.py', 'scripts/review_drafts.py',
                                          'scripts/recorder_launch.py', 'scripts/recorder_targets.py',
                                          'scripts/recording_followup.py', 'scripts/first_trial.py', 'scripts/result_trial.py',

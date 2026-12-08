@@ -3,6 +3,7 @@ import copy
 from pathlib import Path
 import queue
 import sys
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -10,11 +11,88 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'skills/desktop-select/scripts'))
 import desktop_select as app
 import learned_tasks as tasks
+import recorded_plan
+import review_drafts
 import teach_capture as capture
 from test_teach_capture import combo
 
 
 class LocationEditsTests(unittest.TestCase):
+    def test_click_location_survives_field_revision_draft_reopen_and_copy_but_not_execution(self):
+        notes = capture.CaptureNotes()
+        worker = capture._Worker(Mock(hwnd=5), Mock(), notes, queue.Queue(), queue.Queue())
+        notes.add(combo())
+        worker.recent_click = dict(step_id='one', observation=dict(window=5, node=dict(secure=False, role='combobox')))
+        position = dict(x=20, y=45, width=500, height=400)
+        worker._remember_double_target(dict(action='click', window=5, scope_proven=True, x=-80, y=0,
+                                            recorded_window_point=position))
+        notes.add(combo(value='Hybrid'))
+        raw, = notes.snapshot()
+        self.assertEqual(tasks.recorded_position_text(raw), '화면 (-80, 0)')
+        edits = capture.StepEdits()
+        edits.store(raw, '', '이 항목을 {Family}로 설정')
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = review_drafts.ReviewStorage('Sample', 'Demo.exe', 'Demo', Path(tmp))
+            storage.save_draft(edits.review_rows([raw]), 'needs_review', 1)
+            storage = review_drafts.ReviewStorage('Sample', 'Demo.exe', 'Demo', Path(tmp))
+            edits = capture.StepEdits()
+            rows = edits.restore_rows(storage.initial_rows())
+            storage.save_recording(edits.apply(rows))
+            source = tasks.load_task('Sample', Path(tmp))
+            edits = capture.StepEdits()
+            row, = edits.restore_rows(review_drafts.rows_from_task(source))
+            self.assertEqual(tasks.recorded_position_text(row), '화면 (-80, 0)')
+            self.assertEqual(tasks.recorded_window_point(row), position)
+            self.assertEqual(tasks.recorded_gesture(row), 'click')
+            edits.store(row, '선택', '이 항목을 {Type}로 설정')
+            copied = tasks.from_recording('Copy', 'Demo.exe', 'Demo', edits.apply([row]))
+        tasks._validate(copied)
+        self.assertEqual(tasks.recorded_position_text(copied['steps'][0]), '화면 (-80, 0)')
+        self.assertEqual(tasks.recorded_window_point(copied['steps'][0]), position)
+        self.assertEqual(tasks.recorded_gesture(copied['steps'][0]), 'click')
+        self.assertTrue(set(tasks.PRESS_FIELDS).isdisjoint(tasks.summary(copied)['steps'][0]))
+        recipe = recorded_plan.compile_plan(copied)['envelope']['recipe']
+        self.assertTrue(set(tasks.PRESS_FIELDS).isdisjoint(recipe['steps'][0]))
+        self.assertEqual(recipe['steps'][0]['parameter'], 'Type')
+        invoke = Mock(return_value=dict(status='verified', input_dispatched=False, effect_verification='matched'))
+        tasks.replay(copied, 'Demo.exe', 'Demo', {'Type': 'N'}, invoke)
+        self.assertTrue(set(tasks.PRESS_FIELDS).isdisjoint(invoke.call_args.args[0]))
+
+    def test_untrusted_or_protected_press_does_not_record_coordinates(self):
+        notes = capture.CaptureNotes()
+        worker = capture._Worker(Mock(hwnd=5), Mock(), notes, queue.Queue(), queue.Queue())
+        notes.add(combo())
+        event = dict(action='click', window=5, scope_proven=True, x=10, y=20)
+        for down, secure in ((dict(event, scope_proven=False), False), (event, True),
+                             (dict(event, x=True), False), (dict(event, y=2**31), False)):
+            worker.recent_click = dict(step_id='one', observation=dict(window=5, node=dict(secure=secure)))
+            worker._remember_double_target(down)
+            self.assertTrue(set(tasks.PRESS_FIELDS).isdisjoint(notes.snapshot()[0]))
+        with self.assertRaisesRegex(tasks.TaskError, 'invalid_recorded_screen_point'):
+            tasks._validate_step(dict(tasks.recorded_step(combo()), recorded_screen_point=[0, 'text']), set())
+        with self.assertRaisesRegex(tasks.TaskError, 'invalid_recorded_window_point'):
+            tasks._validate_step(dict(tasks.recorded_step(combo()), recorded_window_point=dict(
+                x=10, y=5, width=10, height=20)), set())
+        with self.assertRaisesRegex(tasks.TaskError, 'invalid_recorded_gesture'):
+            tasks._validate_step(dict(tasks.recorded_step(combo()), recorded_gesture='arbitrary'), set())
+
+    def test_legacy_gesture_uses_recognition_not_a_free_form_instruction(self):
+        for reason, gesture in (('double_click_needs_review', 'double-click'), ('drag_needs_review', 'drag'),
+                                ('right_click_requires_menu_teaching', 'right-click'),
+                                ('capture_target_unavailable', '')):
+            raw = capture.manual(reason)
+            raw['description'] = '더블클릭'
+            self.assertEqual(tasks.recorded_gesture(raw), gesture)
+            self.assertEqual(tasks.recorded_gesture({'action': 'saved-step', 'saved': tasks.recorded_step(raw)}), gesture)
+            self.assertIsNone(tasks.recorded_window_point(raw))
+
+    def test_position_sources_are_not_guessed_from_bounding_boxes_or_marker_offsets(self):
+        self.assertEqual(tasks.recorded_position_text(dict(action='press-key')), '')
+        self.assertEqual(tasks.recorded_position_text(dict(visual={'offset': [5, 6]}, bounds=[1, 2, 3, 4])), '')
+        self.assertEqual(tasks.recorded_position_text(dict(menu_window_point=[.1, .25])), '창 기준 (10.00%, 25.00%)')
+        visual = dict(surface='uia-control-point', point=[2500, 10000])
+        self.assertEqual(tasks.recorded_position_text(dict(visual=visual)), '요소 기준 (25.00%, 100.00%)')
+
     def test_known_unreadable_combo_keeps_location_for_user_instruction(self):
         raw = combo()
         raw.pop('value')

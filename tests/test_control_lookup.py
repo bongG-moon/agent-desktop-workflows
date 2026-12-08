@@ -350,8 +350,43 @@ class NativeTargetsTests(unittest.TestCase):
 
     def test_missing_target_is_distinct_from_ambiguous(self):
         self.node('Other')
-        with self.assertRaisesRegex(win.BridgeError, '^target_missing$'):
+        with self.assertRaisesRegex(win.BridgeError, '^target_missing$') as failure:
             self.resolve()
+        self.assertEqual(failure.exception.target_lookup['reason'], 'no_eligible_match')
+        self.assert_closed()
+
+    def test_empty_compound_field_query_falls_back_to_one_exact_id_search_in_same_root(self):
+        form = self.node('Form', 50026)
+        wanted = self.node(parent=form)
+        self.node(parent=self.node('Other', 50026))
+        self.node(role=50000, parent=form)
+        parents = [dict(role='group', automation_id='Form')]
+        self.assertIs(self.resolve(ancestors=parents), wanted)
+        self.assertEqual(len(self.uia.queries), 1)
+        native_search = native.find_all
+        def incomplete(uia, root, **kwargs):
+            return [] if 'roles' in kwargs else native_search(uia, root, **kwargs)
+        with patch.object(native, 'find_all', side_effect=incomplete) as search:
+            self.assertIs(self.resolve(ancestors=parents), wanted)
+            self.assertEqual(search.call_count, 2)
+            search.assert_called_with(self.uia, self.root, automation_id='Field')
+            with self.assertRaisesRegex(win.BridgeError, 'target_missing') as failure:
+                self.resolve(ancestors=[dict(role='group', automation_id='Elsewhere')])
+            self.assertEqual(failure.exception.target_lookup['reason'], 'ancestor_mismatch')
+            self.node(parent=form)
+            with self.assertRaisesRegex(win.BridgeError, 'target_ambiguous'):
+                self.resolve(ancestors=parents)
+        self.assert_closed()
+
+    def test_id_search_keeps_role_protection_and_window_boundaries(self):
+        self.node(role=50000)
+        foreign = self.node(pid=8)
+        hidden = self.node(parent=self.node('Private', 50026, secure=True))
+        with self.assertRaisesRegex(win.BridgeError, 'target_missing') as failure:
+            self.resolve()
+        self.assertEqual(failure.exception.target_lookup['reason'], 'role_mismatch')
+        for node in (foreign, hidden):
+            self.assertFalse({30005, 30011, 30045} & set(node.reads))
         self.assert_closed()
 
     def test_scoped_root_disambiguates_equal_ids_in_other_groups(self):

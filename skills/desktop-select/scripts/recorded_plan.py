@@ -185,6 +185,8 @@ def compile_plan(task, *, replacements=None):
             continue
         if step['action'] in ('conditional-open', 'row-open', 'result-menu'):
             current = deepcopy(step)
+            for key in tasks.PRESS_FIELDS:
+                current.pop(key, None)
             if context is not None:
                 current['window_context'] = context
             converted.append(current)

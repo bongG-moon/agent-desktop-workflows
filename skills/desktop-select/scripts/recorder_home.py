@@ -16,10 +16,10 @@ import review_drafts
 
 
 def step_preview(doc):
+    caption = recorder_theme.step_captions()
     if doc.get('kind') == review_drafts.KIND:
-        return [row['form']['text'] or row['step']['label'] for row in doc['rows']]
-    return [review_drafts.saved_form(step)['text'] or step.get('target') or step['action']
-            for step in doc['steps']]
+        return [caption(row['step'], row['form']['text']) for row in doc['rows']]
+    return [caption(step, review_drafts.saved_form(step)['text']) for step in doc['steps']]
 
 
 def run_editor(name=None):

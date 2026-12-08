@@ -180,6 +180,16 @@ class CaptureNotes:
             self.state = state
             self.partial |= partial
 
+    def _store(self, step):
+        # A field value, row or double click can refine the same press later.
+        # Its first screen point is editorial evidence, never a replay target.
+        previous = self.steps.get(step['id'])
+        if previous and step.get('recognition', {}).get('reason') != 'protected_input_not_recorded':
+            for key in learned_tasks.PRESS_FIELDS:
+                if key in previous:
+                    step[key] = previous[key]
+        self.steps[step['id']] = step
+
     def add(self, step):
         with self.lock:
             if self.closed or self.limit:
@@ -199,7 +209,7 @@ class CaptureNotes:
                 self.limit = self.partial = True
                 step = manual('recording_step_limit')
             self.times.setdefault(step['id'], self.event_at or time.monotonic())
-            self.steps[step['id']] = capture_step(step)
+            self._store(capture_step(step))
 
     def manual(self, label, reason):
         self.add(manual(reason))
@@ -219,7 +229,7 @@ class CaptureNotes:
             previous = self.steps.get(step['id'], {})
             if (not self.closed and previous.get('menu_anchor')
                     and previous.get('recognition', {}).get('reason') == 'right_click_requires_menu_teaching'):
-                self.steps[step['id']] = step
+                self._store(step)
 
     def row_step(self, step_id, number, spec, selection=None, *, cue=None, press=None):
         """Keep the click's original order while the observed row state settles."""
@@ -247,9 +257,9 @@ class CaptureNotes:
                 self.row_fallbacks[step_id] = fallback
             self.times.setdefault(step_id, self.event_at or time.monotonic())
             if spec is None:
-                self.steps[step_id] = self.row_fallbacks[step_id]
+                self._store(self.row_fallbacks[step_id])
             else:
-                self.steps[step_id] = dict(id=step_id, action='row-action', row=spec, label=label + ' 누르기')
+                self._store(dict(id=step_id, action='row-action', row=spec, label=label + ' 누르기'))
             if self.steps[step_id]['action'] == 'row-action':
                 self.steps[step_id]['_ordinary_row_press'] = True
 
@@ -546,7 +556,7 @@ class StepEdits:
             # A user override supersedes the witnessed route. Keep its surface
             # and captions as context; only the new sentence supplies intent.
             menu = step['context']['menu']
-            scope = {k: step[k] for k in ('_capture_window', 'window_context') if k in step}
+            scope = {k: step[k] for k in ('_capture_window', 'window_context', *learned_tasks.PRESS_FIELDS) if k in step}
             step = dict(manual('right_click_requires_menu_teaching', step['id']), **scope,
                         description=step['label'], menu_anchor={k: menu[k] for k in ('target', 'point')})
         return dict(step, **fields)
@@ -698,6 +708,26 @@ def _semantic_list_selection(node):
 class _RowHookPump(recorder.HookPump):
     visual_tracker = None
 
+    def _pin_window_point(self, event):
+        # The window may move or close before the worker handles the release.
+        # Use the hook's own user32 instance, never a UIA lookup or a frame.
+        user = getattr(self, '_user', None)
+        if user is None or event.get('window') != self.binding.hwnd:
+            return
+        C, W = recorder.ctypes, recorder.wintypes
+        rect = W.RECT()
+        try:
+            read = getattr(self, '_read_window_rect', None)
+            if read is None:
+                read = self._read_window_rect = bridge._sig(user, 'GetWindowRect', W.BOOL, W.HWND, C.POINTER(W.RECT))
+            if read(event['window'], C.byref(rect)):
+                point = dict(x=event['x'] - rect.left, y=event['y'] - rect.top,
+                             width=rect.right - rect.left, height=rect.bottom - rect.top)
+                if learned_tasks.valid_result_point(point):
+                    event['recorded_window_point'] = point
+        except OSError:
+            pass  # Optional preview geometry must never interrupt recording.
+
     def _key_event(self, code, *, ctrl, shift, alt, win):
         if code == 13 and not (ctrl or shift or alt or win):
             return {'kind': 'enter'}
@@ -748,6 +778,8 @@ class _RowHookPump(recorder.HookPump):
             if self.visual_tracker is not None and (event.get('scope_proven') or event.get('visual_embedded')):
                 if self.visual_tracker.pin_down(event) and event.get('visual_embedded'):
                     self.last_scoped_down = event['at']
+        if event.get('kind') == 'down' and (event.get('scope_proven') or event.get('visual_embedded')):
+            self._pin_window_point(event)
         return super()._emit(event)
 
 
@@ -1139,6 +1171,15 @@ class _Worker(recorder.CaptureWorker):
                 self.watched['_replace_keys_since'] = getattr(self, '_edit_started', None)
             if event['kind'] == 'up' and down and self.recent_click and self.recent_click['token'] == down['token']:
                 self._remember_double_target(down)
+            elif (event['kind'] == 'up' and down and event['inside']
+                  and max(abs(event[k] - down[k]) for k in ('x', 'y')) > 8):
+                # The base recorder added a manual drag. Attach only its start,
+                # and only to this exact press, never to a preceding field.
+                with self.model.lock:
+                    last = next(reversed(self.model.steps), None)
+                    if (last and self.model.times[last] == down['at'] and
+                            self.model.steps[last].get('recognition', {}).get('reason') == 'drag_needs_review'):
+                        self._remember_press(last, down, observation, gesture='drag')
             return result
         finally:
             self.model.event_at = None
@@ -1169,6 +1210,7 @@ class _Worker(recorder.CaptureWorker):
         if node.get('semantic_label'):
             step['field_label'] = node['semantic_label']
         self.model.add(step)
+        self._remember_press(step['id'], down, observation, gesture='drag')
         self.recent_click = None
         return True
 
@@ -1496,6 +1538,27 @@ class _Worker(recorder.CaptureWorker):
                 return point
         return None
 
+    def _remember_press(self, step_id, down, observation, *, gesture=None):
+        if (not step_id or down.get('scope_proven') is not True or down.get('excluded')
+                or down.get('action') not in ('click', 'right-click')
+                or down.get('menu_pick') or (observation and observation['node'].get('secure') is not False)):
+            return
+        point = [down.get('x'), down.get('y')]
+        if not learned_tasks.valid_screen_point(point):
+            return
+        with self.model.lock:
+            step = self.model.steps.get(step_id)
+            if not step or step.get('recognition', {}).get('reason') in (
+                    'protected_input_not_recorded', 'recording_step_limit', 'popup_scope_unproven'):
+                return
+            step.setdefault('recorded_gesture', gesture or down['action'])
+            if (not observation and step['action'] == 'manual' and not down.get('visual')
+                    and not down.get('visual_embedded') and 'menu_anchor' not in step and 'menu_window_point' not in step):
+                return  # The hook saw a gesture, but could not rule out a protected element.
+            if 'recorded_screen_point' not in step and learned_tasks.recorded_window_point(down):
+                step['recorded_window_point'] = down['recorded_window_point']
+            step.setdefault('recorded_screen_point', point)
+
     def _remember_double_target(self, down):
         # Manual first clicks don't return an ID from the base worker. Keep the actual
         # step and pre-press sample so a paired second click only replaces that step.
@@ -1512,6 +1575,7 @@ class _Worker(recorder.CaptureWorker):
             # A visual or unidentified click can still have a known table. Use the
             # hit already collected on this press; capturing a second tree is unnecessary.
             obs = previous.get('observation')
+            self._remember_press(previous['step_id'], down, obs)
             if (first and not previous['protected'] and down.get('scope_proven') is True
                     and down.get('window') == self.binding.hwnd and obs and obs.get('window') == self.binding.hwnd
                     and obs['node'].get('secure') is False
@@ -1551,6 +1615,11 @@ class _Worker(recorder.CaptureWorker):
                                 (observation and observation['node'].get('secure') is not False)):
                 self.model.add(manual('protected_input_not_recorded', previous_id))
                 return result
+            if previous_id and down.get('scope_proven') is True:
+                with self.model.lock:
+                    step = self.model.steps.get(previous_id)
+                    if step and step.get('recorded_gesture') == 'click':
+                        step['recorded_gesture'] = 'double-click'
             if (spec and not location.get('result_header') and previous_id and down.get('scope_proven') is True and down.get('window') == self.binding.hwnd
                     and not down.get('menu_pick') and (observation is None or observation['node'].get('secure') is False)):
                 with self.model.lock:
@@ -2348,6 +2417,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
     review = None if initial_draft is None else dict(status='recorded', steps=edits.restore_rows(initial_draft),
                                                      input_dispatched=False)
     completed_steps = []
+    paused_for_edit = False
     bound_windows = {}
     picking_window = False
     picker_panel = None
@@ -2486,7 +2556,17 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
     empty_hint = ttk.Label(table, text='기록한 단계가 여기에 표시됩니다.', style='Card.Muted.TLabel')
     empty_hint.place(relx=.5, rely=.5, anchor='center')
     selection_summary = ttk.Label(body, name='selection_summary', style='Small.TLabel')
-    window_detail = ttk.Label(body, name='step_window', wraplength=px(540), style='Small.TLabel')
+    detail_bar = ttk.Frame(body)
+    detail_bar.columnconfigure(0, weight=1)
+    window_detail = ttk.Label(detail_bar, name='step_window', wraplength=px(310), style='Small.TLabel')
+    window_detail.grid(row=0, column=0, sticky='w')
+    position_label = ttk.Label(detail_bar, name='step_position', style='Small.TLabel', wraplength=px(235))
+    position_label.grid(row=0, column=1, sticky='e', padx=px(10))
+    position_button = ttk.Button(detail_bar, name='show_position', text='좌표 확인', style='Add.TButton',
+                                 command=lambda: preview_position())
+    position_button.grid(row=0, column=2, sticky='e')
+    position_preview = None
+    preview_notice_until = 0.
     form = ttk.Frame(body, padding=(px(14), px(10)), style='Card.TFrame')
     form.grid(row=4, column=0, sticky='ew', pady=(px(6), 0))
     form.grid_remove()
@@ -2540,7 +2620,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
 
     def show_step_window(step, steps):
         if step is None:
-            window_detail.grid_remove()
+            detail_bar.grid_remove()
             return
         scope = step.get('_capture_window', {})
         window_title = scope.get('title', title)
@@ -2557,8 +2637,8 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         detail = f'{origin}   {window_title}'
         if window_detail.cget('text') != detail:
             window_detail.configure(text=detail)
-        if not window_detail.winfo_manager():
-            window_detail.grid(row=3, column=0, sticky='ew', pady=(px(4), 0))
+        if not detail_bar.winfo_manager():
+            detail_bar.grid(row=3, column=0, sticky='ew', pady=(px(4), 0))
 
     def location_repairable(step):
         return (step['id'] in unfinished and
@@ -2722,6 +2802,48 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
                 value_changed = False
         return True
 
+    def clear_preview():
+        if position_preview is not None:
+            position_preview.close()
+
+    def show_position(step):
+        clear_preview()
+        recorded_point = learned_tasks.recorded_position_text(step)
+        prefix = '드래그 시작' if learned_tasks.recorded_gesture(step) == 'drag' else '녹화 좌표'
+        position_label.configure(text=f'{prefix}  {recorded_point}' if recorded_point else '기록된 좌표 없음')
+        position_button.state(['!disabled'] if recorded_point else ['disabled'])
+
+    def step_owner(step):
+        scope = step.get('_capture_window')
+        owner = bound_windows.get(id(scope))
+        if owner is None and isinstance(session, CaptureTrail):
+            owner = session.binding_for(step)
+        elif owner is None and session is not None and not scope:
+            owner = session.binding
+        if owner is not None:
+            return owner
+        if locate_window is None:
+            raise ValueError('작업 창을 다시 열어 주세요.')
+        return locate_window(scope)
+
+    def preview_position():
+        nonlocal position_preview
+        if editing is None or listing.selection() != (editing['id'],):
+            return
+        from position_preview import Preview, PreviewError
+        if position_preview is None:
+            position_preview = Preview(root)
+        def notice(text):
+            nonlocal preview_notice_until
+            preview_notice_until = time.monotonic() + 3
+            message.set(text)
+        try:
+            position_preview.show(step_owner(editing), editing, notice)
+        except PreviewError as error:
+            notice(str(error))
+        except (ValueError, OSError, bridge.BridgeError, tk.TclError):
+            notice('녹화한 작업 창을 찾을 수 없습니다. 같은 창을 열고 최소화를 해제하세요.')
+
     def load(step):
         nonlocal syncing, explicit_value, value_changed
         sentence, chosen, arg = edits.form(step)
@@ -2742,6 +2864,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         display_value(chosen, arg)
         selected_number = next((i for i, s in enumerate(steps_now(), 1) if s['id'] == step['id']), '')
         edit_title.set(f'{selected_number}단계 실행할 동작')
+        show_position(step)
         show_step_window(step, steps_now())
         update_step_menu(step)
         refresh_preview()
@@ -2780,6 +2903,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         update_selection_controls()
         if len(selected) == 1 and editing and editing['id'] == selected[0]:
             return
+        clear_preview()
         flush()
         editing = (next((step for step in steps_now() if step['id'] == selected[0]), None)
                    if len(selected) == 1 else None)
@@ -2815,6 +2939,10 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         missing = len(unfinished)
         unlinked = unresolved_window(steps)
         update_save_button(steps)
+        if paused_for_edit:
+            phase.set(f'일시정지 ({len(steps)}개)')
+            message.set('지금은 기록하지 않습니다. 편집 후 녹화 재개를 누르면 목록 끝에 이어집니다.')
+            return
         phase.set(f'단계 검토 ({len(steps)}개)')
         if replace_rows:
             message.set('동작을 선택해 설명을 수정하거나 삭제한 뒤 교체 버튼을 누르세요.' if steps else
@@ -2841,6 +2969,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
             if row_id not in keep:
                 listing.delete(row_id)
                 shown_rows.pop(row_id, None)
+        caption = recorder_theme.step_captions()
         for i, step in enumerate(steps, 1):
             saved = edits.get(step)
             if editing is not None and step['id'] == editing['id'] and editing != step:
@@ -2849,11 +2978,11 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
                 if edits.identity(step) != edits.identity(previous):
                     load(step)
                 else:
+                    show_position(step)
                     refresh_preview()
             directive = saved.get('instruction')
             text, _, _ = edits.form(step)
-            if not text:
-                text = step['label'] if step['label'] != '설명으로 다시 찾을 단계' else '대상 이름을 읽지 못한 클릭'
+            text = caption(step, text)
             state = step_status(step, directive)
             if review is not None and step['id'] in unfinished and state == '준비됨':
                 state = '확인 필요'
@@ -2897,7 +3026,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         def focus():
             nonlocal focus_timer
             focus_timer = None
-            if selected and listing.selection() == selected:
+            if review is not None and selected and listing.selection() == selected:
                 select_row()  # A newly mapped tree may not have delivered its selection event yet.
                 if (editing is not None and editing['id'] == selected[0]
                         and str(sentence_entry.cget('state')) == 'normal'):
@@ -3002,17 +3131,10 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         scope = source.get('_capture_window')
         target_title = scope['title'] if scope else title
         try:
-            owner = bound_windows.get(id(scope))
-            if owner is None and isinstance(session, CaptureTrail):
-                owner = session.binding_for(source)
-            elif owner is None and session is not None and not scope:
-                owner = session.binding
-            if owner is not None:
-                try:
-                    owner.check()
-                except bridge.BridgeError:
-                    owner = None
-            if owner is None:
+            owner = step_owner(source)
+            try:
+                owner.check()
+            except bridge.BridgeError:
                 if locate_window is None:
                     raise ValueError('작업 창을 다시 열어 주세요.')
                 owner = locate_window(scope)
@@ -3133,36 +3255,73 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
     # Plain Enter belongs to the IME when it confirms a Korean composition.
     sentence_entry.bind('<Control-Return>', apply_next_key)
 
-    def start(*_):
-        nonlocal result
-        if review is not None or session.started:
+    def start(*_, resume=False):
+        nonlocal result, session, completed_steps, review, paused_for_edit, poll_timer
+        clear_preview()
+        if resume:
+            if not paused_for_edit:
+                return
+            flush()  # Keep unfinished editor text too. It can be fixed at the next pause.
+        elif review is not None or session.started:
             return
         if not accept_name():
             return
-        remaining = learned_tasks.MAX_STEPS - len(completed_steps)
+        prefix = review['steps'] if resume else completed_steps
+        remaining = learned_tasks.MAX_STEPS - len(prefix)
         if remaining < 1:
-            message.set(f'최대 {learned_tasks.MAX_STEPS}단계에 도달했습니다. 마치고 검토를 누르세요.')
+            message.set(f'최대 {learned_tasks.MAX_STEPS}단계에 도달했습니다. 단계를 줄이거나 저장하세요.')
             return
-        session.notes.max_steps = remaining
+        candidate = session
         try:
             phase.set('녹화 시작 준비 중')
             message.set('‘녹화 중’ 표시가 뜨면 작업 창에서 시연을 시작하세요.')
             root.update_idletasks()
-            session.start()
+            if resume:
+                candidate = session.successor(prefix) if isinstance(session, CaptureTrail) else new_session()
+            candidate.notes.max_steps = remaining
+            candidate.start()
         except Exception as exc:
             diagnostic = exc.code if isinstance(exc, bridge.BridgeError) else 'recording_start_failed'
+            if resume:
+                if candidate is not session and not candidate.ended:
+                    candidate.cancel()
+                phase.set(f'일시정지 ({len(prefix)}개)')
+                message.set(f'재개하지 못했습니다. 작업 창을 확인하거나 지금까지의 기록을 저장하세요. ({diagnostic})')
+                return
             result = {'status': 'blocked', 'diagnostic': diagnostic, 'input_dispatched': False}
             root.destroy()
             return
+        if resume:
+            session = candidate
+            completed_steps = prefix
+            review = None
+            paused_for_edit = False
+            if isinstance(session, CaptureTrail):
+                active_title.set(session.binding.title)
+            form.grid_remove()
+            selection_summary.grid_remove()
+            listing.focus_set()
+            poll_timer = root.after(200, tick)
         update_phase()
 
-    def finish(*_):
-        nonlocal review
-        if review is not None or not (session.started or completed_steps):
-            return
+    def stop_for_review(pause):
+        nonlocal review, paused_for_edit, poll_timer, point_timer, picking_window
+        clear_preview()
+        for timer in (poll_timer, point_timer):
+            if timer is not None:
+                root.after_cancel(timer)
+        poll_timer = point_timer = None
+        picking_window = False
+        paused_for_edit = pause
         review = {'status': 'recorded', 'steps': completed_steps.copy(), 'input_dispatched': False}
         if session.started:
-            review['steps'].extend(session.finish(report_empty=not completed_steps and not replace_rows)['steps'])
+            segment = session.finish(report_empty=not pause and not completed_steps and not replace_rows)
+            review['steps'].extend(segment['steps'])
+
+    def finish(*_, pause=False):
+        if review is not None or not (session.started or completed_steps):
+            return
+        stop_for_review(pause)
         render(review['steps'])
         update_phase()
         focus_instruction_after_idle()
@@ -3212,7 +3371,6 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         point_timer = root.after(3000, connect_pointed)
 
     def add_instruction(*, after_selected=False):
-        nonlocal review
         flush()
         current = steps_now()
         selected = listing.selection()
@@ -3223,16 +3381,21 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
             anchor = current[-1] if current else None
         scope = anchor.get('_capture_window') if anchor else getattr(session, 'scope', None)
         if review is None:
-            if session.started:
-                completed_steps.extend(session.finish(report_empty=False)['steps'])
-            review = {'status': 'recorded', 'steps': completed_steps.copy(), 'input_dispatched': False}
+            stop_for_review(True)
+            render(review['steps'])
+            update_phase()
         if len(review['steps']) >= learned_tasks.MAX_STEPS:
             message.set(f'작업에는 최대 {learned_tasks.MAX_STEPS}단계를 저장할 수 있습니다.')
             return
         step = dict(manual('capture_target_unavailable'), label='직접 입력한 단계')
         if scope:
             step['_capture_window'] = scope
-        position = review['steps'].index(anchor) + 1 if after_selected else len(review['steps'])
+        position = len(review['steps'])
+        if after_selected:
+            position = next((n for n, s in enumerate(review['steps'], 1) if s['id'] == anchor['id']), None)
+            if position is None:
+                message.set('기록된 내용이 바뀌었습니다. 추가할 위치를 다시 선택하세요.')
+                return
         review['steps'].insert(position, step)
         render(review['steps'])
         update_phase()
@@ -3384,6 +3547,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
 
     def save_review():
         nonlocal result
+        clear_preview()
         if review is None or not review['steps']:
             return
         if not accept_name():
@@ -3409,6 +3573,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
 
     def cancel(*_):
         nonlocal result
+        clear_preview()
         result = session.cancel() if session is not None else None
         root.destroy()
 
@@ -3423,7 +3588,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
             warnings = sum(step_status(s, edits.get(s).get('instruction')) != '준비됨' for s in steps)
             paused = session.notes.state == 'paused' or session.notes.limit
             phase.set('녹화 일시 정지' if paused else recording_phase)
-            if not picking_window:
+            if not picking_window and (not preview_notice_until or time.monotonic() >= preview_notice_until):
                 hint = getattr(session, 'active_hint', '')
                 progress = f'{len(steps)}단계 기록'
                 if section and not paused:
@@ -3441,6 +3606,8 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
     ready_phase = '구간 녹화 준비' if section else '녹화 준비'
     recording_phase = '구간 녹화 중' if section else '녹화 중'
     begin = ttk.Button(primary, command=start, style='Primary.TButton')
+    pause_button = ttk.Button(primary, text='일시정지', command=lambda: finish(pause=True))
+    resume_button = ttk.Button(primary, text='녹화 재개', command=lambda: start(resume=True), style='Primary.TButton')
     end = ttk.Button(primary, text='마치고 검토', command=finish, style='Primary.TButton')
     save = ttk.Button(primary, text='저장', command=save_review, style='Primary.TButton')
     add_button = ttk.Menubutton(controls, name='add_step', text='단계 추가', style='Add.TMenubutton')
@@ -3462,7 +3629,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         if picker_panel is not None:
             picker_panel.destroy()
             picker_panel = None
-        for button in (begin, end, save):
+        for button in (begin, pause_button, resume_button, end, save):
             button.pack_forget()
         if review is not None and not rerecord_button.winfo_manager():
             rerecord_button.pack(side='left', after=add_button, padx=(0, px(10)))
@@ -3479,7 +3646,10 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         if review is not None:
             count = len(review['steps'])
             update_review_status(review['steps'])
-            save.pack()
+            if paused_for_edit:
+                resume_button.pack(side='left', padx=(0, px(10)))
+            save.configure(style='Quiet.TButton' if paused_for_edit else 'Primary.TButton')
+            save.pack(side='left')
             if count and len(listing.selection()) == 1:
                 form.grid()
             else:
@@ -3487,6 +3657,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
         elif session.started:
             phase.set(recording_phase)
             message.set('대상 창에서 동작을 수행한 뒤 마치고 검토를 누르세요.')
+            pause_button.pack(side='left', padx=(0, px(10)))
             end.pack(side='left')
         else:
             phase.set('녹화 일시 정지' if completed_steps else ready_phase)
@@ -3516,7 +3687,7 @@ def capture(binding, *, title, save_recording=None, save_draft=None, initial_dra
     def resize(event):
         if event.widget is root:
             status_line.configure(wraplength=max(px(160), event.width - primary.winfo_reqwidth() - px(60)))
-            window_detail.configure(wraplength=max(px(200), event.width - px(44)))
+            window_detail.configure(wraplength=max(px(130), event.width - px(420)))
             window_caption.configure(wraplength=max(px(160), event.width - px(140)))
             style.configure('Summary.TButton', wraplength=max(px(160), event.width - px(80)))
     root.bind('<Configure>', resize)

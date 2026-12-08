@@ -560,6 +560,84 @@ def recorded_result_selector(raw):
     return raw.get('selector') if raw.get('action') == 'double-click-result' else result_surface_hint(raw)
 
 
+PRESS_FIELDS = ('recorded_screen_point', 'recorded_window_point', 'recorded_gesture')
+_GESTURES = ('click', 'double-click', 'right-click', 'drag')
+
+
+def valid_screen_point(point):
+    # Mouse hook coordinates are signed LONGs on the virtual desktop.
+    return (isinstance(point, list) and len(point) == 2
+            and all(type(n) is int and -(2**31) <= n < 2**31 for n in point))
+
+
+def recorded_window_point(step):
+    """The actual press position relative to the outer window at mouse down."""
+    if step.get('action') == 'saved-step':
+        step = step['saved']
+    point = step.get('recorded_window_point')
+    if isinstance(point, dict) and set(point) == {'x', 'y', 'width', 'height'} and valid_result_point(point):
+        return point
+    return None
+
+
+def recorded_gesture(step):
+    """Describe the witnessed gesture, never infer it from free-form instructions."""
+    if step.get('action') == 'saved-step':
+        step = step['saved']
+    gesture = step.get('recorded_gesture')
+    if gesture in _GESTURES:
+        return gesture
+    reason = step.get('reason') or step.get('recognition', {}).get('reason')
+    action = step.get('action')
+    if reason == 'double_click_needs_review' or action == 'double-click-result' or (
+            action == 'visual-click' and step.get('visual', {}).get('gesture') == 'double-click'):
+        return 'double-click'
+    if reason == 'drag_needs_review':
+        return 'drag'
+    if reason == 'right_click_requires_menu_teaching' or action in ('right-click', 'result-menu'):
+        return 'right-click'
+    if action in ('click', 'visual-click', 'row-action'):
+        return 'click'
+    return ''
+
+
+def validate_recorded_press(step):
+    if 'recorded_screen_point' in step and not valid_screen_point(step['recorded_screen_point']):
+        raise TaskError('invalid_recorded_screen_point')
+    if 'recorded_window_point' in step and not recorded_window_point(step):
+        raise TaskError('invalid_recorded_window_point')
+    if 'recorded_gesture' in step and step['recorded_gesture'] not in _GESTURES:
+        raise TaskError('invalid_recorded_gesture')
+
+
+def recorded_position_text(step):
+    """Describe captured positions only. Never resolve a live window or infer a point."""
+    if step.get('action') == 'saved-step':
+        step = step['saved']
+    parts = []
+    point = step.get('recorded_screen_point')
+    if valid_screen_point(point):
+        parts.append(f'화면 ({point[0]}, {point[1]})')
+    position = step.get('recorded_position')
+    table = step.get('result_point') or (position.get('result_point') if isinstance(position, dict) else None)
+    if valid_result_point(table):
+        parts.append(f"표 기준 ({table['x']}, {table['y']})")
+    row = step.get('row_cue', {}).get('point')
+    if valid_screen_point(row):
+        parts.append(f'행 기준 ({row[0]}, {row[1]})')
+    menu = step.get('menu_anchor') or step.get('context', {}).get('menu') or {}
+    for label, ratios in (('창', step.get('menu_window_point')), ('영역', menu.get('point'))):
+        if (isinstance(ratios, list) and len(ratios) == 2
+                and all(type(v) in (int, float) and 0 <= v < 1 for v in ratios)):
+            parts.append(f'{label} 기준 ({ratios[0]:.2%}, {ratios[1]:.2%})')
+    visual = step.get('visual') or step.get('visual_hint') or {}
+    if isinstance(visual, dict) and visual.get('surface') == 'uia-control-point':
+        control = visual.get('point')
+        if valid_screen_point(control) and all(0 <= p <= 10000 for p in control):
+            parts.append(f'요소 기준 ({control[0]/100:.2f}%, {control[1]/100:.2f}%)')
+    return '  /  '.join(parts)
+
+
 def taught_position(raw):
     """Keep original geometry available when an edit uses a different targeting method."""
     if 'result_point' not in raw:
@@ -945,6 +1023,8 @@ def _capture_command(raw):
     """Retain a witnessed field, keyboard gesture or item as a literal task step."""
     if raw.get('action') in CAPTURE_COMMANDS and 'selector' in raw:
         result = dict(raw)
+        for key in PRESS_FIELDS:
+            result.pop(key, None)
         _validate_capture_command(result)
         return result
     source = raw.get('target', {})
@@ -1408,6 +1488,14 @@ def _check_instruction(step, spec):
     return compiled
 
 
+def _keep_press(source, result):
+    validate_recorded_press(source)
+    for key in PRESS_FIELDS:
+        if key in source:
+            result[key] = deepcopy(source[key])
+    return result
+
+
 def instructed_step(raw_step, spec):
     """Turn a provisional instruction into the same source step used by replay.
 
@@ -1424,7 +1512,7 @@ def instructed_step(raw_step, spec):
         result = dict(action='row-action', **deepcopy(row), **_annotations(raw_step))
         result['description'] = spec['text']
         _validate_row(result)
-        return result
+        return _keep_press(raw_step, result)
     result = _apply_instruction(raw_step, spec)
     # Keep capture evidence outside the executable selector. A changed sentence may
     # name a different target, then later be edited back to the demonstrated gesture.
@@ -1438,7 +1526,7 @@ def instructed_step(raw_step, spec):
     if ((result['action'] == 'double-click-result' or is_double_click_step(result))
             and 'result_point' not in result and (position := taught_position(raw_step))):
         result['recorded_position'] = position
-    return result
+    return _keep_press(raw_step, result)
 
 
 def _apply_instruction(raw_step, spec):
@@ -1587,6 +1675,10 @@ def _apply_instruction(raw_step, spec):
 def recorded_step(raw):
     if not isinstance(raw, dict):
         return _manual('capture_target_unavailable')
+    return _keep_press(raw, _recorded_command(raw))
+
+
+def _recorded_command(raw):
     if raw.get('action') == 'saved-step':
         step = dict(raw['saved'])
         if 'window_context' in raw:
@@ -1746,7 +1838,7 @@ def summary(plan):
     steps = []
     for step in plan['steps']:
         item = {k: v for k, v in step.items() if k not in (
-            'row', 'row_hint', 'recorded_row', 'row_cue', 'context', 'visual', 'visual_hint')}
+            'row', 'row_hint', 'recorded_row', 'row_cue', 'context', 'visual', 'visual_hint', *PRESS_FIELDS)}
         if location := row_location(step):
             item['row_location'] = location
         if step.get('visual', {}).get('surface') == 'uia-control-point':
@@ -1894,6 +1986,9 @@ def _validate_current_result(step):
 def _validate_step(s, parameters):
     if not isinstance(s, dict) or not isinstance(s.get('action'), str):
         raise TaskError('invalid_task_step')
+    if any(key in s for key in PRESS_FIELDS):
+        validate_recorded_press(s)
+        s = {k: v for k, v in s.items() if k not in PRESS_FIELDS}
     if 'recorded_position' in s:
         if 'result_point' in s or not (s['action'] == 'double-click-result' or is_double_click_step(s)) or not taught_position(s):
             raise TaskError('invalid_recorded_position')
@@ -2414,6 +2509,8 @@ def replay(plan, exe, window, overrides, invoke, *, only=None):
                     missing_parameters=list(dict.fromkeys(missing)))
     for number, s in sequence:
         step = s.copy()
+        for key in PRESS_FIELDS:
+            step.pop(key, None)
         if step['action'] in VALUE_ACTIONS:
             if number in values:
                 step['value'] = values[number]
